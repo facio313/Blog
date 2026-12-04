@@ -15,10 +15,12 @@ import {
   type AuthorFields,
   type AuthorPost,
   type AuthorPostSummary,
+  type AuthorSaveAction,
   type AuthorSession,
 } from './author-api'
 import { useAuthorSession } from './AuthorSession'
 import { AuthorNavigationGuard } from './AuthorNavigationGuard'
+import { AuthorImageForm, type ImageInsertion } from './AuthorImageForm'
 import './author.css'
 
 interface EditorFields extends Omit<AuthorFields, 'tags'> {
@@ -57,7 +59,7 @@ function requestFields(fields: EditorFields): AuthorFields {
   }
 }
 
-function fieldError(fields: EditorFields, action: 'draft' | 'publish'): string | null {
+function fieldError(fields: EditorFields, action: AuthorSaveAction): string | null {
   if (action === 'publish' && (!fields.title.trim() || !fields.contentRaw.trim())) {
     return '발행하려면 제목과 Markdown 본문을 작성해 주세요.'
   }
@@ -85,12 +87,13 @@ function savedTime(value: string): string {
   }).format(new Date(value))
 }
 
-function readFile(file: File): Promise<string> {
+function readFile(file: File, asDataUrl = false): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader()
     reader.onload = () => resolve(String(reader.result))
     reader.onerror = () => reject(new Error('file_read_failed'))
-    reader.readAsText(file)
+    if (asDataUrl) reader.readAsDataURL(file)
+    else reader.readAsText(file)
   })
 }
 
@@ -184,6 +187,7 @@ function WritingRoom({
   const loadedKeyRef = useRef<string | null>(routeKey === 'new' ? 'new' : null)
   const aliveRef = useRef(true)
   const fileRef = useRef<HTMLInputElement>(null)
+  const sourceRef = useRef<HTMLTextAreaElement>(null)
   const [session, setSession] = useState(initialSession)
   const [post, setPost] = useState<AuthorPost | null>(null)
   const [fields, setFields] = useState<EditorFields>(emptyFields)
@@ -194,7 +198,7 @@ function WritingRoom({
   const [notice, setNotice] = useState('')
   const [conflict, setConflict] = useState(false)
   const [needsLogin, setNeedsLogin] = useState(false)
-  const [busy, setBusy] = useState<'draft' | 'publish' | 'import' | 'reload' | null>(null)
+  const [busy, setBusy] = useState<AuthorSaveAction | 'import' | 'reload' | null>(null)
   const busyRef = useRef(false)
   const [revision, setRevision] = useState(0)
   const [view, setView] = useState<'source' | 'split' | 'preview'>('split')
@@ -296,19 +300,26 @@ function WritingRoom({
   const reportError = useCallback((cause: unknown) => {
     setError(authorErrorMessage(cause))
     if (cause instanceof AuthorApiError) {
-      if (cause.code === 'edit_conflict') setConflict(true)
+      if (cause.code === 'edit_conflict' || cause.code === 'post_not_published') setConflict(true)
       if (cause.status === 401 || cause.status === 403) setNeedsLogin(true)
     }
   }, [])
 
   const save = useCallback(
-    async (action: 'draft' | 'publish') => {
+    async (action: AuthorSaveAction, insertion?: ImageInsertion) => {
       if (busyRef.current || loading || loadError || conflict) return
       const validation = fieldError(fields, action)
       if (validation) {
         setError(validation)
         return
       }
+      if (
+        action === 'unpublish' &&
+        !window.confirm(
+          '이 글을 비공개로 전환할까요? 현재 편집 내용은 초안으로 저장되며, 다시 발행하면 같은 주소로 읽을 수 있습니다.',
+        )
+      )
+        return
       busyRef.current = true
       setBusy(action)
       setError(null)
@@ -321,20 +332,42 @@ function WritingRoom({
             routeRef.current === `id:${post.id}` &&
             loadedKeyRef.current === routeRef.current))
       try {
-        const { post: next } = await saveAuthorPost(requestFields(fields), action, session, post)
-        if (action === 'publish') onPublished()
+        const input = requestFields(fields)
+        let image: { id: string; data: string } | undefined
+        if (insertion) {
+          const id = crypto.randomUUID()
+          const alt = insertion.alt.replace(/[\\[\]]/g, '\\$&')
+          const offset = sourceRef.current?.selectionEnd ?? input.contentRaw.length
+          const before = input.contentRaw.slice(0, offset)
+          const after = input.contentRaw.slice(offset)
+          input.contentRaw = `${before}${before ? '\n\n' : ''}![${alt}](/blog/api/images/${id})${after ? '\n\n' : ''}${after}`
+          if (new TextEncoder().encode(input.contentRaw).byteLength > markdownByteLimit) {
+            setError('이미지 링크를 포함한 본문은 512 KiB 이하여야 합니다.')
+            return
+          }
+          const encoded = await readFile(insertion.file, true)
+          image = { id, data: encoded.slice(encoded.indexOf(',') + 1) }
+          if (!isCurrentPost()) return
+        }
+        const { post: next } = await saveAuthorPost(input, action, session, post, image)
+        if (action !== 'draft') onPublished()
         if (!isCurrentPost()) return
         applyPost(next)
         setRevision((value) => value + 1)
         setNotice(
-          action === 'publish'
-            ? '글을 발행했습니다.'
-            : next.status === 'published'
-              ? '수정 내용을 초안으로 저장했습니다. 공개된 글은 발행할 때 바뀝니다.'
-              : '초안을 저장했습니다.',
+          insertion
+            ? '이미지를 넣고 현재 내용을 초안으로 저장했습니다.'
+            : action === 'publish'
+              ? '글을 발행했습니다.'
+              : action === 'unpublish'
+                ? '글을 비공개로 전환하고 현재 편집 내용을 초안으로 저장했습니다.'
+                : next.status === 'published'
+                  ? '수정 내용을 초안으로 저장했습니다. 공개된 글은 발행할 때 바뀝니다.'
+                  : '초안을 저장했습니다.',
         )
         loadedKeyRef.current = `id:${next.id}`
         setParams({ id: next.id }, { replace: true })
+        return true
       } catch (cause) {
         if (isCurrentPost()) reportError(cause)
       } finally {
@@ -513,9 +546,19 @@ function WritingRoom({
                   : '아직 저장하지 않았습니다'}
             </span>
             {post?.status === 'published' ? (
-              <Link to={`/posts/${post.slug}`}>
-                공개 글 보기 <ArrowUpRight size={14} aria-hidden="true" />
-              </Link>
+              <>
+                <Link to={`/posts/${post.slug}`}>
+                  공개 글 보기 <ArrowUpRight size={14} aria-hidden="true" />
+                </Link>
+                <button
+                  className="author-visibility-action"
+                  type="button"
+                  disabled={Boolean(busy) || conflict}
+                  onClick={() => void save('unpublish')}
+                >
+                  {busy === 'unpublish' ? '전환 중…' : '비공개로 전환'}
+                </button>
+              </>
             ) : null}
           </div>
 
@@ -612,6 +655,11 @@ function WritingRoom({
             </div>
           </div>
 
+          <AuthorImageForm
+            key={routeKey}
+            disabled={Boolean(busy) || conflict}
+            onInsert={(image) => save('draft', image)}
+          />
           <div className={`author-editor-panes view-${view}`}>
             {view !== 'preview' ? (
               <div className="author-source-pane">
@@ -624,6 +672,7 @@ function WritingRoom({
                 </div>
                 <textarea
                   id="author-content"
+                  ref={sourceRef}
                   value={fields.contentRaw}
                   spellCheck={false}
                   disabled={Boolean(busy)}

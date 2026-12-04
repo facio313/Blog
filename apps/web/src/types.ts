@@ -23,8 +23,13 @@ export interface PostsResponse {
   pages: number
 }
 
+export interface InitialNotes extends PostsResponse {
+  criteria: { category?: string; query?: string; tag?: string; month?: string }
+}
+
 export interface MetaResponse {
   categories: Array<{ name: string; count: number }>
+  months: Array<{ month: string; count: number }>
   stats: {
     posts: number
     categories: number
@@ -35,4 +40,5 @@ export interface MetaResponse {
 export interface PostResponse {
   post: PostDetail
   related: PostSummary[]
+  neighbors: Record<'previous' | 'next', Pick<PostSummary, 'slug' | 'title' | 'category'> | null>
 }

@@ -1,4 +1,5 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -42,6 +43,7 @@ describe.sequential('authoring persistence and publication', () => {
     bundle = (await seedFromBundle(pool, bundlePath)).bundle
     app = await buildApp({
       pool,
+      publicBaseUrl: 'https://bonifacio.work/blog',
       author: {
         mode: 'sso',
         owner: 'cks',
@@ -93,6 +95,117 @@ describe.sequential('authoring persistence and publication', () => {
     }
     const after = await pool.query('SELECT count(*)::int AS count FROM posts')
     expect(after.rows).toEqual(before.rows)
+  })
+
+  it('stores an image with its draft, serves only genuine published image references, and removes unused bytes', async () => {
+    const png = await readFile(new URL('./fixtures/pixel.png', import.meta.url))
+    const webp = await readFile(new URL('./fixtures/pixel.webp', import.meta.url))
+    const first = { id: randomUUID(), data: png.toString('base64') }
+    const second = { id: randomUUID(), data: webp.toString('base64') }
+    const path = (id: string) => `/blog/api/images/${id}`
+    const contentRaw = `![화면 설명](${path(first.id)})`
+    const initial = await app.inject({
+      method: 'POST',
+      url: '/blog/api/author/posts',
+      headers: mutationHeaders,
+      payload: { ...fields, contentRaw, image: first, action: 'draft' },
+    })
+    expect(initial.statusCode).toBe(201)
+    let post = initial.json<{ post: AuthorPost }>().post
+    const ownerPath = `/blog/api/author/images/${first.id}`
+    const preview = await app.inject({
+      method: 'POST',
+      url: '/blog/api/author/preview',
+      headers: mutationHeaders,
+      payload: { contentRaw },
+    })
+    expect(preview.json<{ contentHtml: string }>().contentHtml).toContain(`src="${ownerPath}"`)
+    const bytes = await app.inject({ url: ownerPath, headers: identity })
+    expect(bytes.statusCode).toBe(200)
+    expect(bytes.headers['content-type']).toBe('image/png')
+    expect(bytes.rawPayload.equals(png)).toBe(true)
+    expect((await app.inject({ url: ownerPath })).statusCode).toBe(401)
+    expect((await app.inject({ url: path(first.id) })).statusCode).toBe(404)
+
+    async function save(
+      action: 'publish' | 'draft' | 'unpublish',
+      source: string,
+      image?: typeof first,
+    ) {
+      const response = await app.inject({
+        method: 'PUT',
+        url: `/blog/api/author/posts/${post.id}`,
+        headers: mutationHeaders,
+        payload: {
+          ...fields,
+          version: post.version,
+          contentRaw: source,
+          action,
+          ...(image ? { image } : {}),
+        },
+      })
+      expect(response.statusCode).toBe(200)
+      post = response.json<{ post: AuthorPost }>().post
+    }
+    await save('publish', contentRaw)
+    const live = await app.inject({ url: path(first.id) })
+    expect(live.rawPayload.equals(png)).toBe(true)
+    expect(live.headers['cache-control']).toBe('no-store')
+    const nextSource = `![대체 화면](${path(second.id)})\n\n\`![이전 예시](${path(first.id)})\``
+    await save('draft', nextSource, second)
+    expect((await app.inject({ url: path(first.id) })).statusCode).toBe(200)
+    expect((await app.inject({ url: path(second.id) })).statusCode).toBe(404)
+    await save('publish', nextSource)
+    expect((await app.inject({ url: path(first.id) })).statusCode).toBe(404)
+    expect((await app.inject({ url: ownerPath, headers: identity })).statusCode).toBe(404)
+    const secondLive = await app.inject({ url: path(second.id) })
+    expect(secondLive.headers['content-type']).toBe('image/webp')
+    expect(secondLive.rawPayload.equals(webp)).toBe(true)
+    await save('unpublish', nextSource)
+    expect((await app.inject({ url: path(second.id) })).statusCode).toBe(404)
+    expect(
+      (await app.inject({ url: `/blog/api/author/images/${second.id}`, headers: identity }))
+        .statusCode,
+    ).toBe(200)
+    await save('draft', '이미지를 제거한 원고')
+    expect(
+      (await pool.query('SELECT id FROM post_images WHERE post_id = $1', [post.id])).rows,
+    ).toEqual([])
+  })
+
+  it('rejects unsupported or unreferenced attachments without creating a post or image', async () => {
+    const valid = (await readFile(new URL('./fixtures/pixel.png', import.meta.url))).toString(
+      'base64',
+    )
+    const id = randomUUID()
+    const before = await pool.query('SELECT count(*) FROM posts')
+    const url = '/blog/api/author/posts'
+    for (const [data, source] of [
+      [Buffer.from('plain text').toString('base64'), `![역할](/blog/api/images/${id})`],
+      [valid, '본문만 저장'],
+    ]) {
+      const response = await app.inject({
+        method: 'POST',
+        url,
+        headers: mutationHeaders,
+        payload: { ...fields, contentRaw: source, action: 'draft', image: { id, data } },
+      })
+      expect([400, 422]).toContain(response.statusCode)
+    }
+    const denied = await app.inject({
+      method: 'POST',
+      url,
+      headers: identity,
+      payload: {
+        ...fields,
+        contentRaw: `![그림](/blog/api/images/${id})`,
+        image: { id, data: valid },
+        action: 'draft',
+      },
+    })
+    expect(denied.statusCode).toBe(403)
+    expect((await pool.query('SELECT count(*) FROM posts')).rows).toEqual(before.rows)
+    expect((await pool.query('SELECT id FROM post_images WHERE id=$1', [id])).rows).toEqual([])
   })
 
   it('creates a private draft and exposes neither its body nor title in public queries', async () => {
@@ -184,6 +297,9 @@ describe.sequential('authoring persistence and publication', () => {
     expect(created).toMatchObject({ status: 'published', hasDraft: true, version: 3, ...changed })
     const publicAfter = await app.inject({ method: 'GET', url: `/blog/api/posts/${created.slug}` })
     expect(publicAfter.json()).toEqual(publicBefore.json())
+    const feed = await app.inject({ url: '/blog/feed.xml' })
+    expect(feed.body).toContain(publicBefore.json<{ post: { title: string } }>().post.title)
+    expect(feed.body).not.toContain(changed.title)
     const reloaded = await app.inject({
       method: 'GET',
       url: `/blog/api/author/posts/by-slug/${created.slug}`,
@@ -288,6 +404,69 @@ describe.sequential('authoring persistence and publication', () => {
       headers: identity,
     })
     expect(newDraft.json().post).toEqual(created)
+  })
+
+  it('withdraws a published note with its edits and republishes it at the original URL and date', async () => {
+    const source = bundle.posts.filter((post) => post.status === 'published')[1]!
+    const authorUrl = `/blog/api/author/posts/${source.id}`
+    const publicUrl = `/blog/api/posts/${encodeURIComponent(source.slug)}`
+    const original = (await app.inject({ url: authorUrl, headers: identity })).json<{
+      post: AuthorPost
+    }>().post
+    const initialCount = (await app.inject({ url: '/blog/api/meta' })).json().stats.posts
+    const edited = { ...fields, title: '비공개 전환 테스트', contentRaw: '편집 중인 비공개 원고.' }
+    const update = (action: 'draft' | 'publish' | 'unpublish', version: number) =>
+      app.inject({
+        method: 'PUT',
+        url: authorUrl,
+        headers: mutationHeaders,
+        payload: { ...edited, action, version },
+      })
+
+    const saved = await update('draft', original.version)
+    expect(saved.statusCode).toBe(200)
+    const stale = await update('unpublish', original.version)
+    expect(stale.statusCode).toBe(409)
+    expect(stale.json()).toEqual({ error: 'edit_conflict' })
+    expect((await app.inject({ url: publicUrl })).json().post.title).toBe(original.title)
+
+    const savedVersion = saved.json<{ post: AuthorPost }>().post.version
+    edited.contentRaw = '비공개 전환 직전에 수정한 원고.'
+    const withdrawn = await update('unpublish', savedVersion)
+    expect(withdrawn.statusCode).toBe(200)
+    const draft = withdrawn.json<{ post: AuthorPost }>().post
+    expect(draft).toMatchObject({
+      ...edited,
+      id: original.id,
+      slug: original.slug,
+      publishedAt: original.publishedAt,
+      version: savedVersion + 1,
+      status: 'draft',
+      hasDraft: true,
+    })
+    expect((await seedFromBundle(pool, bundlePath)).changed).toBe(0)
+    expect((await app.inject({ url: authorUrl, headers: identity })).json().post).toEqual(draft)
+    expect((await app.inject({ url: publicUrl })).statusCode).toBe(404)
+    expect((await app.inject({ url: '/blog/api/meta' })).json().stats.posts).toBe(initialCount - 1)
+    const search = await app.inject({
+      url: `/blog/api/posts?q=${encodeURIComponent(original.title)}&limit=50`,
+    })
+    expect(search.json().items).not.toContainEqual(expect.objectContaining({ slug: original.slug }))
+    const alreadyPrivate = await update('unpublish', draft.version)
+    expect(alreadyPrivate.statusCode).toBe(409)
+    expect(alreadyPrivate.json()).toEqual({ error: 'post_not_published' })
+
+    const republished = await update('publish', draft.version)
+    expect(republished.statusCode).toBe(200)
+    expect(republished.json().post).toMatchObject({
+      slug: original.slug,
+      status: 'published',
+      publishedAt: original.publishedAt,
+      hasDraft: false,
+    })
+    expect((await app.inject({ url: publicUrl })).json().post.contentHtml).toContain(
+      edited.contentRaw,
+    )
   })
 
   it('also rejects an editor snapshot made stale by a seed update before its first save', async () => {

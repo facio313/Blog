@@ -10,7 +10,7 @@ Bonifacio의 중계 역할을 건드리지 않고 독립적으로 실행되는 �
 flowchart LR
   Visitor[Browser] --> Edge[Bonifacio host TLS / edge]
   Edge -->|/blog/* :5176| Web[React SPA + Nginx]
-  Web -->|/blog/api/*| API[Fastify / Node.js :9176]
+  Web -->|글 목록 · 상세 · RSS · 사이트맵 · API| API[Fastify / Node.js :9176]
   API --> DB[(PostgreSQL / cksDB)]
   Posts[Read-only _posts] --> Importer[Deterministic importer]
   Policy[Import policy + redaction] --> Importer
@@ -29,16 +29,17 @@ flowchart LR
 
 홈은 Zune HD의 큰 활자와 방향성 있는 모션을 출발점으로, Bonifacio의 `notes. / in motion` 콘셉트로 재구성했다. 가로로 이어지는 큰 제목, `read / explore / search` 세로 메뉴, 먹색·코럴·민트 팔레트를 쓴다. 기본은 Windows 10 Mobile을 참고한 크기별 타일 보기이며 글자 목록으로 전환할 수 있다. 기기 화면이나 브랜드를 그대로 복제하지 않는다.
 
-- 공개 API 기반 글 목록과 카테고리 필터
+- 최신 글부터 12개씩 표시하는 목록. 카테고리, 글에 붙은 태그, 발행 월(한국 시간)을 선택하고 다음·이전 페이지로 이동할 수 있다. 예를 들어 `/blog/notes?month=2022-12&view=list&page=2`를 열면 해당 목록의 두 번째 페이지가 열린다.
 - 기본 타일 보기, `view=list`로 공유·복원되는 글자 목록, 분류 변경 시 보기 유지(기존 `view=tiles` 주소도 지원)
-- `/` 키 또는 Search 버튼으로 여는 전체 화면 검색
-- 제목·카테고리·본문을 대상으로 하는 PostgreSQL 검색
-- sanitized article HTML, syntax highlighting, 읽기 진행률, 관련 글
+- `/` 키 또는 Search 버튼으로 검색하면 제목·소개·요약·카테고리·태그·본문에서 일치하는 글을 최근순으로 최대 6개 보여 준다. Enter 또는 `전체 결과 보기`로 전체 검색 결과를 열 수 있다. 검색어와 필터, 페이지가 주소에 남아 새로고침하거나 공유해도 같은 조건으로 열린다.
+- 정제한 본문, 코드 구문 강조와 읽기 진행률. 글 끝에서 같은 분류의 관련 글이나 전체 발행 순서의 이전·다음 글을 열고, 읽던 목록 조건으로 돌아갈 수 있다.
 - sticky 목차와 모바일 native disclosure 목차
 - 모바일 전체 화면 Index, 터치 크기 보장, 키보드 Escape 종료
 - 왼쪽 축으로 펼쳐지는 활자·검색 전환, 순차 타일 진입, 눌림 피드백, 첫 진입 시 한 번만 펼쳐지는 파형
 - `prefers-reduced-motion`에서 이동·회전·반복 모션 제거
-- 홈 OG card와 글별 title/description/canonical metadata
+- 자바스크립트를 끄면 홈의 글 목록 링크로 들어가 공개 글을 검색하고, 분류·태그·발행 월 링크와 이전·다음 페이지를 이용할 수 있다.
+- 글의 `글 주소 복사`로 대표 주소를 공유할 수 있다. 글을 직접 열면 최초 HTML에 제목·본문·설명과 공유 미리보기 정보가 담겨, 자바스크립트 없이도 본문을 읽을 수 있다. 미리보기 카드는 블로그 대표 이미지를 사용한다.
+- 하단 `RSS 구독`에서 최신 공개 글 20개의 제목·소개·주소를 구독할 수 있다. `/blog/sitemap.xml`에는 홈과 모든 공개 글의 대표 주소가 담긴다.
 - `/blog/write` Markdown 작업실: `.md` 가져오기·내보내기, 게시글과 같은 렌더러의 미리보기, 초안 저장·발행·기존 글 수정
 - Bonifacio 중앙 사용자 `cks` 전용 작성 권한, 다른 탭과의 저장 충돌 감지
 
@@ -62,6 +63,8 @@ npm run dev
 - API health: `http://127.0.0.1:9176/blog/api/health`
 
 PostgreSQL 접속값이나 포트를 바꾸려면 `.env.example`을 참고해 shell environment로 제공한다. 실제 비밀번호가 들어간 `.env`는 commit하지 않는다.
+
+글 목록과 상세의 첫 HTML을 만들 때 서버는 `BLOG_WEB_SHELL_URL`에서 웹 앱의 `index.html`을 읽는다. 기본값은 `http://127.0.0.1:5176/blog/index.html`이며 Vite 포트를 바꾸면 이 주소도 맞춘다. 개발·운영 Compose는 컨테이너 내부 주소 `http://blogWeb:8080/blog/index.html`을 쓴다. 독자에게 공유할 대표 주소는 별도의 `BLOG_PUBLIC_BASE_URL`로 정한다.
 
 Docker가 있는 ARM64 환경에서는 branch별 인증 계약을 resolver가 설정한 상태로 로컬 stack을 띄울 수 있다.
 
@@ -95,12 +98,15 @@ npm run content:bundle -- --source /Users/cksmacbook/Desktop/Develop/Project/_po
 
 공개 API는 읽기 전용이다. draft/review/quarantined row와 발행 전 수정본은 공개 목록·검색·상세 모두에서 제외된다.
 
-| Method | Path                    | 설명                                       |
-| ------ | ----------------------- | ------------------------------------------ |
-| GET    | `/blog/api/health`      | PostgreSQL까지 포함한 readiness            |
-| GET    | `/blog/api/meta`        | 공개 글·카테고리 통계                      |
-| GET    | `/blog/api/posts`       | `q`, `category`, `page`, `limit` 목록 검색 |
-| GET    | `/blog/api/posts/:slug` | sanitized 본문과 같은 분류의 관련 글       |
+| Method | Path                    | 설명                                                                                 |
+| ------ | ----------------------- | ------------------------------------------------------------------------------------ |
+| GET    | `/blog/api/health`      | PostgreSQL까지 포함한 readiness                                                      |
+| GET    | `/blog/api/meta`        | 공개 글·카테고리 통계와 발행 월별 건수                                               |
+| GET    | `/blog/api/posts`       | `q`, `category`, `tag`, `month`(`YYYY-MM`), `page`, `limit`(1~50, 기본 12) 목록 검색 |
+| GET    | `/blog/api/posts/:slug` | 정제한 본문, 같은 분류의 관련 글, 발행 순서의 이전·다음 글                           |
+| GET    | `/blog/api/images/:id`  | 현재 공개본에서 사용하는 본문 이미지                                                 |
+| GET    | `/blog/feed.xml`        | 최신 공개 글 20개를 제공하는 RSS 피드                                                |
+| GET    | `/blog/sitemap.xml`     | 홈과 공개 글 전체의 XML 사이트맵                                                     |
 
 작성 API `/blog/api/author/*`는 Bonifacio edge SSO의 검증된 사용자 `cks`와 Blog 전용 edge secret을 모두 확인한다. 저장·미리보기·파일 변환 요청에는 같은 출처 확인과 CSRF 토큰(다른 웹사이트의 대리 요청을 막는 값) 검증도 적용한다. 별도 비밀번호나 로그인 세션은 만들지 않는다. 운영 인증 설정이 없으면 작성 API는 닫힌 상태로 유지된다. 연결 설정과 활성화 절차는 [작성자 인증 문서](docs/AUTHOR_AUTH.md)를 따른다.
 
@@ -110,9 +116,14 @@ npm run content:bundle -- --source /Users/cksmacbook/Desktop/Develop/Project/_po
 2. 새 글을 작성하거나 `.md` 파일을 불러온다. 제목·설명·카테고리·태그와 Markdown 본문을 편집하고 미리보기로 확인한다.
 3. `초안 저장`은 비공개 수정본을 DB에 저장한다. 이미 발행한 글을 편집해도 기존 공개본은 유지된다.
 4. `발행`을 누르면 현재 편집 내용을 공개본에 반영한다. 기존 글의 주소와 최초 발행 시각은 유지된다.
-5. 작업실의 글 목록에서 초안을 다시 열거나, 공개 글의 수정 링크로 기존 글을 편집한다. 내보내기는 저장 전 내용을 포함한 `.md` 파일을 만든다.
+5. `비공개로 전환`을 누르고 확인하면 현재 입력을 초안으로 저장하고 글을 공개 목록·검색·RSS·사이트맵에서 내린다. 독자가 기존 주소를 열면 404가 표시된다. 작업실에서 다시 발행하면 같은 주소와 최초 발행 시각이 복원된다.
+6. 작업실의 글 목록에서 초안을 다시 열거나, 공개 글의 수정 링크로 기존 글을 편집한다. 내보내기는 저장 전 내용을 포함한 `.md` 파일을 만든다.
 
 파일은 UTF-8 `.md`/`.MD`, 본문은 최대 512 KiB다. 파일 앞의 YAML metadata에서 `title`, `description`, `category` 또는 `categories`, `tags`를 읽으며 본문은 그대로 보존한다. 파일의 `published`, `date`, `slug`는 자동 발행이나 기존 글의 주소 변경에 사용하지 않는다. 내보낸 파일은 `published: false`로 표시한다.
+
+**본문 이미지.** `본문에 이미지 넣기`에서 파일과 이미지 설명을 입력하고 `이미지 넣고 초안 저장`을 누른다. 서버는 이미지와 해당 이미지를 참조하는 초안을 한 번에 저장한다. 버전 충돌이나 검증 오류가 발생하면 둘 다 저장 전 상태를 유지한다. PNG·JPEG·정지 WebP 파일을 한 번에 한 장씩 넣을 수 있다. 한 장은 최대 512 KiB이고 가로×세로는 최대 16,777,216픽셀이다. 글 정보와 본문, 인코딩한 이미지 데이터를 합친 요청 전체는 1 MiB 이하여야 한다.
+
+초안 미리보기는 작성자 권한으로 이미지를 읽는다. 발행하면 공개본에서 사용하는 이미지만 해당 주소로 열리고, 비공개로 전환하면 공개 이미지 주소도 404를 반환한다. 수정 초안에서 이미지를 빼도 기존 공개본이 사용하는 동안은 유지된다. 서버는 글을 저장할 때 공개본과 저장한 초안 양쪽에서 빠진 이미지를 정리한다. 내보낸 Markdown에는 `/blog/api/images/…` 형태의 원래 글 이미지 주소가 남는다. 다른 글이나 다른 블로그에서 재사용하려면 원본 이미지 파일을 그 글에 다시 첨부한다.
 
 코드 블록의 구문 강조는 `js`, `ts`, `java`, `python`, `sql`, `html` 등 Highlight.js의 common 언어를 명시했을 때 적용한다. 언어 자동 판별은 수행하지 않으며, 언어가 없거나 지원하지 않는 경우와 16,384 UTF-16 코드 단위를 초과하는 큰 블록은 원문을 안전하게 escape한 일반 코드로 표시한다. 미리보기와 발행은 같은 렌더러를 사용한다.
 

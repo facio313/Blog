@@ -15,6 +15,7 @@ const environmentSchema = z.object({
   BLOG_HOST: z.string().default('127.0.0.1'),
   BLOG_DATABASE_URL: z.string().min(1).default('postgresql://localhost/bonifacio_blog_dev'),
   BLOG_PUBLIC_BASE_URL: z.string().url().default('http://127.0.0.1:5176/blog'),
+  BLOG_WEB_SHELL_URL: z.string().url().default('http://127.0.0.1:5176/blog/index.html'),
   BLOG_CONTENT_BUNDLE_PATH: z.string().default('content/seed/posts.json'),
   BLOG_AUTO_MIGRATE: booleanFromString,
   BLOG_SEED_ON_START: booleanFromString,
@@ -39,6 +40,7 @@ export interface BlogConfig {
   host: string
   databaseUrl: string
   publicBaseUrl: string
+  webShellUrl: string
   contentBundlePath: string
   autoMigrate: boolean
   seedOnStart: boolean
@@ -146,6 +148,7 @@ export function loadConfig(environment: NodeJS.ProcessEnv = process.env): BlogCo
     host: parsed.BLOG_HOST,
     databaseUrl: parsed.BLOG_DATABASE_URL,
     publicBaseUrl: parsed.BLOG_PUBLIC_BASE_URL.replace(/\/$/, ''),
+    webShellUrl: parsed.BLOG_WEB_SHELL_URL,
     contentBundlePath: workspaceRelativePath(parsed.BLOG_CONTENT_BUNDLE_PATH),
     autoMigrate: parsed.BLOG_AUTO_MIGRATE,
     seedOnStart: parsed.BLOG_SEED_ON_START,

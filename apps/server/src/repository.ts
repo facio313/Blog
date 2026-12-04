@@ -1,5 +1,7 @@
 import type { Pool } from 'pg'
-import type { ContentFormat, PostDetail, PostSummary } from './types.js'
+import type { ContentFormat, PostDetail, PostNeighbors, PostSummary } from './types.js'
+
+const collectionOrder = 'published_at DESC NULLS LAST, title ASC, slug ASC'
 
 interface PostRow {
   slug: string
@@ -18,6 +20,8 @@ interface PostRow {
 export interface ListPostFilters {
   query?: string
   category?: string
+  tag?: string
+  month?: string
   page: number
   limit: number
 }
@@ -47,8 +51,23 @@ export class PostRepository {
       conditions.push(`category = $${values.length}`)
     }
 
+    if (filters.tag) {
+      values.push(filters.tag)
+      conditions.push(
+        `EXISTS (SELECT 1 FROM unnest(tags) AS t(name) WHERE lower(t.name) = lower($${values.length}))`,
+      )
+    }
+
+    if (filters.month) {
+      values.push(`${filters.month}-01`)
+      const firstDay = `$${values.length}::date`
+      conditions.push(`published_at >= (${firstDay}::timestamp AT TIME ZONE 'Asia/Seoul')
+        AND published_at < ((${firstDay} + interval '1 month') AT TIME ZONE 'Asia/Seoul')`)
+    }
+
     if (filters.query) {
-      values.push(`%${filters.query}%`)
+      const literal = filters.query.replace(/[\\%_]/g, '\\$&')
+      values.push(`%${literal}%`)
       const position = values.length
       conditions.push(`(
         title ILIKE $${position}
@@ -72,7 +91,7 @@ export class PostRepository {
         SELECT slug, title, description, excerpt, category, tags, reading_minutes, published_at
         FROM posts
         WHERE ${where}
-        ORDER BY published_at DESC NULLS LAST, title ASC
+        ORDER BY ${collectionOrder}
         LIMIT $${values.length - 1} OFFSET $${values.length}
       `,
       values,
@@ -106,6 +125,13 @@ export class PostRepository {
     }
   }
 
+  async publishedSlugs(): Promise<string[]> {
+    const result = await this.pool.query<{ slug: string }>(
+      "SELECT slug FROM posts WHERE status = 'published' ORDER BY slug",
+    )
+    return result.rows.map((row) => row.slug)
+  }
+
   async categories(): Promise<Array<{ name: string; count: number }>> {
     const result = await this.pool.query<{ name: string; count: string }>(`
       SELECT category AS name, count(*)::text AS count
@@ -115,6 +141,18 @@ export class PostRepository {
       ORDER BY count(*) DESC, category ASC
     `)
     return result.rows.map((row) => ({ name: row.name, count: Number(row.count) }))
+  }
+
+  async publicationMonths(): Promise<Array<{ month: string; count: number }>> {
+    const result = await this.pool.query<{ month: string; count: string }>(`
+      SELECT to_char(published_at AT TIME ZONE 'Asia/Seoul', 'YYYY-MM') AS month,
+             count(*)::text AS count
+      FROM posts
+      WHERE status = 'published' AND published_at IS NOT NULL
+      GROUP BY month
+      ORDER BY month DESC
+    `)
+    return result.rows.map((row) => ({ month: row.month, count: Number(row.count) }))
   }
 
   async stats(): Promise<{ posts: number; categories: number; latestPublishedAt: string | null }> {
@@ -136,6 +174,23 @@ export class PostRepository {
       categories: Number(row?.categories ?? 0),
       latestPublishedAt: row?.latest_published_at?.toISOString() ?? null,
     }
+  }
+
+  async neighbors(slug: string): Promise<PostNeighbors> {
+    const result = await this.pool.query<PostNeighbors>(
+      `WITH summaries AS (
+         SELECT slug, title, published_at,
+                jsonb_build_object('slug', slug, 'title', title, 'category', category) AS item
+         FROM posts WHERE status = 'published'
+       ), neighbors AS (
+         SELECT slug, lag(item) OVER collection AS previous, lead(item) OVER collection AS next
+         FROM summaries
+         WINDOW collection AS (ORDER BY ${collectionOrder})
+       )
+       SELECT previous, next FROM neighbors WHERE slug = $1`,
+      [slug],
+    )
+    return result.rows[0] ?? { previous: null, next: null }
   }
 
   async related(category: string, currentSlug: string, limit = 3): Promise<PostSummary[]> {

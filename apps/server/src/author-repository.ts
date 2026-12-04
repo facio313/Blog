@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { Pool, PoolClient } from 'pg'
 import type { AuthorFields } from './content/markdown-file.js'
-import { renderContent, stripMarkup } from './content/render.js'
+import { renderContent, renderedImageIds, stripMarkup } from './content/render.js'
+import type { PostImage } from './content/images.js'
 import type { ContentFormat, PostStatus } from './types.js'
 
 interface AuthorRow {
@@ -36,6 +37,8 @@ export class AuthorPostError extends Error {
       | 'post_not_found'
       | 'unsupported_format'
       | 'edit_conflict'
+      | 'invalid_image_reference'
+      | 'post_not_published'
       | 'publication_requires_content',
     readonly statusCode: number,
   ) {
@@ -138,14 +141,23 @@ export class AuthorRepository {
 
   async save(
     input: AuthorFields,
-    action: 'draft' | 'publish',
+    action: 'draft' | 'publish' | 'unpublish',
     user: string,
     existing?: { id: string; version: number },
+    image?: PostImage,
   ): Promise<AuthorPost> {
+    if (action === 'unpublish' && !existing) throw new AuthorPostError('post_not_published', 409)
     const fields = normalizeFields(input)
     // Render once, before acquiring a connection or a row lock. The exact output
     // checked here is also the output stored in the public post.
-    const html = action === 'publish' ? renderContent(fields.contentRaw, 'markdown') : ''
+    const html =
+      action === 'publish' || fields.contentRaw.includes('![')
+        ? renderContent(fields.contentRaw, 'markdown')
+        : ''
+    const imageIds = renderedImageIds(html)
+    if (image && (action !== 'draft' || !imageIds.includes(image.id))) {
+      throw new AuthorPostError('invalid_image_reference', 422)
+    }
     if (action === 'publish' && !html.trim()) {
       throw new AuthorPostError('publication_requires_content', 422)
     }
@@ -165,10 +177,14 @@ export class AuthorRepository {
         if (!row || row.status === 'quarantined') throw new AuthorPostError('post_not_found', 404)
         if (row.content_format !== 'markdown') throw new AuthorPostError('unsupported_format', 422)
         if (row.edit_version !== existing.version) throw new AuthorPostError('edit_conflict', 409)
+        if (action === 'unpublish' && row.status !== 'published') {
+          throw new AuthorPostError('post_not_published', 409)
+        }
         await client.query(
           `UPDATE posts SET editor_managed = true, editor_user = $2,
+           status = CASE WHEN $3 THEN 'draft' ELSE status END,
            edit_version = edit_version + 1, updated_at = clock_timestamp() WHERE id = $1`,
-          [id, user],
+          [id, user, action === 'unpublish'],
         )
       } else {
         const sourcePath = `_editor/${id}.md`
@@ -191,7 +207,33 @@ export class AuthorRepository {
         )
       }
 
-      if (action === 'draft') {
+      if (image) {
+        const inserted = await client.query(
+          'INSERT INTO post_images (id, post_id, media_type, data) VALUES ($1, $2, $3, $4) ON CONFLICT (id) DO NOTHING',
+          [image.id, id, image.mediaType, image.data],
+        )
+        if (inserted.rowCount !== 1) throw new AuthorPostError('invalid_image_reference', 422)
+      }
+      if (imageIds.length) {
+        const owned = await client.query(
+          'SELECT id FROM post_images WHERE post_id = $1 AND id = ANY($2::uuid[])',
+          [id, imageIds],
+        )
+        if (owned.rowCount !== imageIds.length)
+          throw new AuthorPostError('invalid_image_reference', 422)
+      }
+      if (action !== 'draft') {
+        await client.query(
+          'UPDATE post_images SET in_public_version = id = ANY($2::uuid[]) WHERE post_id = $1',
+          [id, action === 'publish' ? imageIds : []],
+        )
+      }
+      // A saved draft may drop an image that is still present in the last published version.
+      await client.query(
+        'DELETE FROM post_images WHERE post_id = $1 AND NOT in_public_version AND NOT (id = ANY($2::uuid[]))',
+        [id, imageIds],
+      )
+      if (action !== 'publish') {
         await client.query(
           `INSERT INTO post_drafts (post_id, title, description, category, tags, content_raw)
            VALUES ($1, $2, $3, $4, $5, $6)

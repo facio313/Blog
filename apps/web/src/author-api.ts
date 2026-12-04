@@ -3,6 +3,8 @@ export interface AuthorSession {
   csrfToken: string
 }
 
+export type AuthorSaveAction = 'draft' | 'publish' | 'unpublish'
+
 export interface AuthorFields {
   title: string
   description: string
@@ -34,6 +36,7 @@ export interface AuthorPostSummary {
 }
 
 export const markdownByteLimit = 512 * 1024
+export const imageByteLimit = 512 * 1024
 
 export class AuthorApiError extends Error {
   constructor(
@@ -91,14 +94,24 @@ export function getAuthorPost(
 
 export function saveAuthorPost(
   fields: AuthorFields,
-  action: 'draft' | 'publish',
+  action: AuthorSaveAction,
   session: AuthorSession,
   current: AuthorPost | null,
+  image?: { id: string; data: string },
 ): Promise<{ post: AuthorPost }> {
+  const body = {
+    ...fields,
+    action,
+    ...(current ? { version: current.version } : {}),
+    ...(image ? { image } : {}),
+  }
+  if (image && new TextEncoder().encode(JSON.stringify(body)).byteLength > 1024 * 1024) {
+    throw new AuthorApiError('image_request_too_large', 413)
+  }
   return request(current ? `/posts/${encodeURIComponent(current.id)}` : '/posts', {
     csrfToken: session.csrfToken,
     method: current ? 'PUT' : 'POST',
-    body: { ...fields, action, ...(current ? { version: current.version } : {}) },
+    body,
   })
 }
 
@@ -135,6 +148,14 @@ export function authorErrorMessage(error: unknown): string {
   if (error.code === 'edit_conflict') {
     return '다른 창에서 이 글을 변경했습니다. 현재 입력은 그대로 두었습니다. .md로 보관한 뒤 최신 버전을 불러와 주세요.'
   }
+  if (error.code === 'post_not_published')
+    return '이미 비공개인 글입니다. 최신 버전을 불러와 주세요.'
+  if (error.code === 'invalid_image')
+    return '이미지를 읽지 못했습니다. 512 KiB 이하, 1,677만 픽셀 이하의 PNG·JPEG·정지 WebP 파일을 선택해 주세요.'
+  if (error.code === 'image_request_too_large')
+    return '이미지와 글의 전송 크기가 1 MiB를 넘습니다. 더 작은 이미지를 선택해 주세요.'
+  if (error.code === 'invalid_image_reference')
+    return '이 글의 이미지 참조를 확인해 주세요. 코드 블록 밖에 이미지를 넣고, 다른 글의 첨부 이미지는 파일을 다시 선택해 주세요.'
   if (error.code === 'invalid_csrf_token') {
     return '로그인 상태가 변경되었습니다. 로그인 상태를 갱신한 뒤 다시 저장해 주세요.'
   }

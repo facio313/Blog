@@ -87,7 +87,11 @@ function setup({
         contentRaw: String(payload.contentRaw),
         version: method === 'POST' ? 1 : stored.version + 1,
         status:
-          payload.action === 'publish' ? 'published' : method === 'POST' ? 'draft' : stored.status,
+          payload.action === 'publish'
+            ? 'published'
+            : payload.action === 'unpublish' || method === 'POST'
+              ? 'draft'
+              : stored.status,
         hasDraft: payload.action !== 'publish',
       }
       return json({ post: stored }, method === 'POST' ? 201 : 200)
@@ -240,6 +244,33 @@ describe('Markdown writing room', () => {
     expect(screen.getByLabelText('Markdown')).toHaveValue('두 번째 저장')
   })
 
+  it('inserts alt text and uploads the image with the private draft, preserving the surrounding text', async () => {
+    const { fetchMock, published } = setup({ path: '/write?id=note-1' })
+    const source = await screen.findByLabelText<HTMLTextAreaElement>('Markdown')
+    fireEvent.change(source, { target: { value: '앞\n뒤' } })
+    source.setSelectionRange(1, 1)
+    fireEvent.click(screen.getByText('본문에 이미지 넣기'))
+    const picker = screen.getByLabelText(/이미지 파일/)
+    fireEvent.change(picker, {
+      target: { files: [new File(['test'], 'shot.png', { type: 'image/png' })] },
+    })
+    fireEvent.change(screen.getByLabelText('이미지 설명'), { target: { value: '설정 [화면]' } })
+    fireEvent.submit(screen.getByRole('button', { name: '이미지 넣고 초안 저장' }).closest('form')!)
+    await screen.findByText('이미지를 넣고 현재 내용을 초안으로 저장했습니다.')
+    const saved = fetchMock.mock.calls.find(
+      ([url, options]) => String(url).endsWith('/author/posts/note-1') && options?.method === 'PUT',
+    )
+    const payload = JSON.parse(String(saved?.[1]?.body))
+    expect(payload.image).toEqual({ id: expect.any(String), data: 'dGVzdA==' })
+    expect(payload.action).toBe('draft')
+    expect(payload.version).toBe(7)
+    expect(payload.contentRaw).toBe(
+      `앞\n\n![설정 \\[화면\\]](/blog/api/images/${payload.image.id})\n\n\n뒤`,
+    )
+    expect(source).toHaveValue(payload.contentRaw)
+    expect(published).not.toHaveBeenCalled()
+  })
+
   it('loads an existing post by slug and separates its private draft from publication', async () => {
     const { fetchMock, published } = setup({ path: '/write?slug=existing-note' })
     expect(await screen.findByLabelText('제목')).toHaveValue(initialPost.title)
@@ -263,6 +294,32 @@ describe('Markdown writing room', () => {
       version: 8,
       contentRaw: '아직 공개하지 않을 수정',
     })
+  })
+
+  it('asks before withdrawing a published post and includes the latest editor contents', async () => {
+    const { fetchMock, published } = setup({ path: '/write?slug=existing-note' })
+    await screen.findByDisplayValue(initialPost.title)
+    const updatedBody = '비공개로 보관할 원고'
+    fireEvent.change(screen.getByLabelText('Markdown'), { target: { value: updatedBody } })
+    const withdraw = screen.getByRole('button', { name: '비공개로 전환' })
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true)
+    fireEvent.click(withdraw)
+    expect(confirm).toHaveBeenCalledTimes(1)
+    expect(fetchMock.mock.calls.filter(([, options]) => options?.method === 'PUT')).toHaveLength(0)
+    expect(screen.getByLabelText('Markdown')).toHaveValue(updatedBody)
+    fireEvent.click(withdraw)
+    expect(await screen.findByText(/글을 비공개로 전환하고/)).toBeInTheDocument()
+    const update = fetchMock.mock.calls.find(([, options]) => options?.method === 'PUT')
+    expect(JSON.parse(String(update?.[1]?.body))).toMatchObject({
+      action: 'unpublish',
+      version: initialPost.version,
+      contentRaw: updatedBody,
+    })
+    expect(screen.queryByRole('link', { name: '공개 글 보기' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '비공개로 전환' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '발행' })).toBeEnabled()
+    expect(screen.getByLabelText('Markdown')).toHaveValue(updatedBody)
+    expect(published).toHaveBeenCalledOnce()
   })
 
   it('imports a Markdown file as unsaved inputs without publishing its frontmatter', async () => {

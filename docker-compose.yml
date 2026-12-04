@@ -49,6 +49,7 @@ services:
       BLOG_PORT: '9176'
       BLOG_DATABASE_URL: postgresql://blog:blog-development-password@blogDb:5432/blog
       BLOG_PUBLIC_BASE_URL: http://127.0.0.1:5176/blog
+      BLOG_WEB_SHELL_URL: http://blogWeb:8080/blog/index.html
       BLOG_CONTENT_BUNDLE_PATH: /app/content/seed/posts.json
       BLOG_AUTO_MIGRATE: 'true'
       BLOG_SEED_ON_START: 'true'

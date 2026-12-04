@@ -20,6 +20,8 @@ async function start(): Promise<void> {
 
   const app = await buildApp({
     pool,
+    publicBaseUrl: config.publicBaseUrl,
+    webShellUrl: config.webShellUrl,
     author: config.author,
     logger: { level: config.logLevel, redact: authorLogRedactions },
   })

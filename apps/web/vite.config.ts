@@ -8,6 +8,9 @@ export default defineConfig({
     port: 5176,
     strictPort: true,
     proxy: {
+      '/blog/posts/': 'http://127.0.0.1:9176',
+      '^/blog/notes/?(?:\\?|$)': 'http://127.0.0.1:9176',
+      '^/blog/(feed|sitemap)\\.xml(?:\\?|$)': 'http://127.0.0.1:9176',
       '/blog/api': {
         target: 'http://127.0.0.1:9176',
       },

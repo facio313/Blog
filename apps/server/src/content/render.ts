@@ -3,6 +3,7 @@ import hljs from 'highlight.js/lib/common'
 import { Marked } from 'marked'
 import { markedHighlight } from 'marked-highlight'
 import sanitizeHtml from 'sanitize-html'
+import { imageUrlPattern } from './images.js'
 import type { ContentFormat } from '../types.js'
 
 function escapeHtml(input: string): string {
@@ -44,6 +45,7 @@ const allowedTags = [
   'section',
   'figure',
   'figcaption',
+  'img',
   'details',
   'summary',
   'mark',
@@ -78,12 +80,12 @@ function plainTextToHtml(input: string): string {
     .join('\n')
 }
 
-function sanitize(input: string): string {
+function sanitize(input: string, preview: boolean): string {
   return sanitizeHtml(input, {
     allowedTags,
     allowedAttributes: {
       a: ['href', 'title', 'target', 'rel'],
-      img: ['src', 'alt', 'title', 'width', 'height', 'loading'],
+      img: ['src', 'alt', 'title', 'loading'],
       code: ['class'],
       pre: ['class'],
       div: ['class'],
@@ -114,11 +116,19 @@ function sanitize(input: string): string {
           },
         }
       },
-      img: (_tagName, attributes) => ({
-        tagName: 'img',
-        attribs: { ...attributes, loading: 'lazy' },
-      }),
+      img: (_tagName, attributes) => {
+        const match = imageUrlPattern.exec(attributes.src || '')
+        return {
+          tagName: 'img',
+          attribs: {
+            ...attributes,
+            src: match ? (preview ? `/blog/api/author/images/${match[1]}` : match[0]) : '',
+            loading: 'lazy',
+          },
+        }
+      },
     },
+    exclusiveFilter: (frame) => frame.tag === 'img' && !frame.attribs.src,
   })
 }
 
@@ -144,7 +154,7 @@ function addHeadingIds(input: string): string {
   return $.html()
 }
 
-export function renderContent(input: string, format: ContentFormat): string {
+export function renderContent(input: string, format: ContentFormat, preview = false): string {
   const rendered =
     format === 'markdown'
       ? String(markdown.parse(input))
@@ -152,7 +162,22 @@ export function renderContent(input: string, format: ContentFormat): string {
         ? extractHtmlBody(input)
         : plainTextToHtml(input)
 
-  return addHeadingIds(sanitize(rendered))
+  return addHeadingIds(sanitize(rendered, preview))
+}
+
+export function renderedImageIds(html: string): string[] {
+  if (!html.includes('<img ')) return []
+  const $ = load(html, null, false)
+  return [
+    ...new Set(
+      $('img[src]')
+        .toArray()
+        .flatMap((image) => {
+          const id = imageUrlPattern.exec($(image).attr('src') || '')?.[1]
+          return id ? [id] : []
+        }),
+    ),
+  ]
 }
 
 export function stripMarkup(input: string): string {

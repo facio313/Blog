@@ -53,3 +53,14 @@ export interface PostDetail extends PostSummary {
   contentFormat: ContentFormat
   sourcePath: string
 }
+
+export type PostNeighbors = Record<
+  'previous' | 'next',
+  Pick<PostSummary, 'slug' | 'title' | 'category'> | null
+>
+
+export interface PublicArticle {
+  post: PostDetail
+  related: PostSummary[]
+  neighbors: PostNeighbors
+}

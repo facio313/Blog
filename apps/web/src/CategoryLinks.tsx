@@ -41,7 +41,11 @@ export function CategoryLinks({
       key: 'all',
       label: 'All notes',
       count: undefined,
-      active: !activeCategory,
+      active:
+        !activeCategory &&
+        !searchParams.get('q') &&
+        !searchParams.get('tag') &&
+        !searchParams.get('month'),
       to: {
         pathname: '/',
         search:
@@ -53,7 +57,7 @@ export function CategoryLinks({
       label: category.name,
       count: category.count,
       active: activeCategory === category.name,
-      to: collectionUrl(pathname, requestedView, category.name),
+      to: collectionUrl(pathname, requestedView, category.name, searchParams),
     })),
   ]
 

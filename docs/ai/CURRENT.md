@@ -1,3 +1,15 @@
+## 2026-12-03~04 블로그 기본 기능 보완 (dev)
+
+- 공개 글이 늘어날 때도 끝까지 찾을 수 있도록 목록을 12개씩 표시한다. 검색어·카테고리·태그·발행 월·페이지·보기 방식이 주소에 남는다. 글에서 관련 글과 발행 순서의 이웃 글을 읽은 뒤 원래 목록으로 돌아갈 수 있다.
+- 글과 보관함의 첫 HTML에 공개 내용을 담았다. 자바스크립트 없이도 글 읽기와 목록 검색·이동이 가능하다. 글 주소 복사, 공유 미리보기, 최신 글 20개의 RSS, 홈과 공개 글 전체의 사이트맵을 제공한다. 없는 글과 비공개 글에는 HTTP 404를 반환한다.
+- 작성기는 PNG·JPEG·정적 WebP 이미지와 대체 텍스트를 지원한다. 비공개 전환을 확정하면 편집 내용이 초안에 저장되고 공개 글과 첨부 이미지 접근이 함께 닫힌다. 재발행하면 기존 글 주소를 사용한다. 이미지 저장용 마이그레이션은 `apps/server/migrations/003_post_images.sql`이다.
+- 검증은 로컬 PostgreSQL 17.9, Nginx 1.29.4, Chromium에서 수행했다. 기존 공개 글 32개, 비공개 상태 3종, RSS 20개와 사이트맵 33개 주소를 확인했다. 별도 DB에서 공개 글 72개가 6페이지에 중복·누락 없이 표시됐고, 백업을 새 DB로 복원한 뒤 글의 상태와 이미지 바이트가 일치했다.
+- 브라우저에서 검색·목록 복귀, 필터 목록 새로고침 시 중복 조회 0회, 이미지 초안→발행→비공개→같은 주소로 재발행을 확인했다. 320px와 390px에서 가로 넘침이 없었다. 화면 캡처는 로컬 `output/playwright/`에 `01-public-archive.png`와 `02-mobile-reader.png`로 저장했다.
+- 서버 테스트 99개와 웹 테스트 43개, 타입 검사, 빌드, 린트, 포맷, 브랜치별 인증 계약, 개발·운영 Compose 구성 검사를 통과했다. React Router 패치 업데이트 후 운영 의존성 감사 결과는 취약점 0건이었다.
+- 이번 변경의 대상 브랜치는 `dev`다. 운영 반영 시에는 기존 ARM64 이미지 검증 절차와 실제 SSO 연동 확인이 남아 있다. 기능과 사용법은 [README](../../README.md), 백업 범위는 [운영 문서](../OPERATIONS.md)에 정리했다.
+
+---
+
 ## 2026-11-12 main/dev policy migration
 
 - User-authorized scope: preserve the latest production main and migrate implementation/local execution to dev; do not publish or deploy this policy change to main.

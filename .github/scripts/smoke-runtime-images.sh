@@ -93,6 +93,7 @@ docker run --detach \
   --env BLOG_PORT=9176 \
   --env "BLOG_DATABASE_URL=${database_url}" \
   --env BLOG_PUBLIC_BASE_URL=https://bonifacio.work/blog \
+  --env BLOG_WEB_SHELL_URL=http://blogWeb:8080/blog/index.html \
   --env BLOG_CONTENT_BUNDLE_PATH=/app/content/seed/posts.json \
   --env BLOG_AUTO_MIGRATE=true \
   --env BLOG_SEED_ON_START=true \
@@ -145,6 +146,7 @@ grep -Fq 'does not match image' <<<"$server_contract_failure"
 docker run --detach \
   --name "$web_container" \
   --network "$network_name" \
+  --network-alias blogWeb \
   --read-only \
   --tmpfs /tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777 \
   --security-opt no-new-privileges:true \
@@ -199,11 +201,24 @@ curl --fail --silent --show-error --dump-header "$index_headers" \
 grep -Eiq '^cache-control:.*no-cache' "$index_headers"
 grep -Eiq '^content-security-policy:' "$index_headers"
 grep -Eiq '^strict-transport-security:' "$index_headers"
-grep -Fq '<div id="root"></div>' "$index_body"
+grep -Fq '<noscript><a href="/blog/notes">' "$index_body"
 
-spa_body="${temporary_directory}/spa.html"
-curl --fail --silent --show-error "${origin}/blog/posts/runtime-smoke" --output "$spa_body"
-cmp --silent "$index_body" "$spa_body"
+notes_body="${temporary_directory}/notes.html"
+curl --fail --silent --show-error "${origin}/blog/notes" --output "$notes_body"
+grep -Fq 'rel="next"' "$notes_body"
+
+missing_body="${temporary_directory}/missing.html"
+[[ "$(curl --silent --show-error --output "$missing_body" --write-out '%{http_code}' "${origin}/blog/posts/runtime-smoke")" == 404 ]]
+grep -Fq 'content="noindex"' "$missing_body"
+
+article_path="$(curl --fail --silent --show-error "${origin}/blog/api/posts?limit=1" | python3 -c \
+  'import json, sys, urllib.parse; print("/blog/posts/" + urllib.parse.quote(json.load(sys.stdin)["items"][0]["slug"], safe=""))')"
+article_body="${temporary_directory}/article.html"
+grep -Fq "href=\"${article_path}\"" "$notes_body"
+curl --fail --silent --show-error "${origin}${article_path}" --output "$article_body"
+grep -Fq 'property="og:type" content="article"' "$article_body"
+grep -Fq 'id="blog-article-content"' "$article_body"
+grep -Fq 'id="blog-article-data"' "$article_body"
 
 api_headers="${temporary_directory}/api.headers"
 api_body="${temporary_directory}/api.json"
@@ -216,14 +231,36 @@ python3 -c \
   'import json, pathlib, sys; assert json.loads(pathlib.Path(sys.argv[1]).read_text()) == {"ok": True}' \
   "$api_body"
 
+python3 - "$origin" <<'PY'
+import sys
+import urllib.request
+import xml.etree.ElementTree as ET
+
+origin = sys.argv[1]
+with urllib.request.urlopen(origin + "/blog/feed.xml", timeout=10) as response:
+    assert response.headers.get_content_type() == "application/rss+xml"
+    feed = ET.parse(response)
+    article = feed.findtext("./channel/item/link")
+    assert article and article.startswith("https://bonifacio.work/blog/posts/")
+with urllib.request.urlopen(origin + "/blog/sitemap.xml", timeout=10) as response:
+    assert response.headers.get_content_type() == "application/xml"
+    sitemap = ET.parse(response)
+    urls = sitemap.findall(".//{http://www.sitemaps.org/schemas/sitemap/0.9}loc")
+    assert article in {url.text for url in urls}
+PY
+
 asset_path="$(python3 -c \
   'import pathlib, re, sys; match = re.search(r"(?:src|href)=\"(/blog/assets/[^\"]+)\"", pathlib.Path(sys.argv[1]).read_text()); assert match; print(match.group(1))' \
   "$index_body")"
 asset_headers="${temporary_directory}/asset.headers"
+grep -Fq "$asset_path" "$article_body"
 curl --fail --silent --show-error --dump-header "$asset_headers" \
   "${origin}${asset_path}" --output /dev/null
 grep -Eiq '^cache-control:.*public.*immutable' "$asset_headers"
 
+curl --fail --silent --show-error "${origin}/blog/notes?view=list&page=2" --output "${temporary_directory}/notes-page-2.html"
+grep -Fq 'rel="prev"' "${temporary_directory}/notes-page-2.html"
+[[ "$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' "${origin}/blog/missing-page")" == 404 ]]
 [[ "$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' "${origin}/")" == 404 ]]
 
 echo "Runtime migration, seed, non-root/read-only execution, nginx, SPA, asset, and API proxy smoke passed."

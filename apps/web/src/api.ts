@@ -25,13 +25,19 @@ export function getPosts(
   filters: {
     query?: string | undefined
     category?: string | undefined
+    tag?: string | undefined
+    month?: string | undefined
+    page?: number | undefined
     limit?: number | undefined
   } = {},
   signal?: AbortSignal,
 ): Promise<PostsResponse> {
-  const search = new URLSearchParams({ limit: String(filters.limit ?? 50) })
+  const search = new URLSearchParams({ limit: String(filters.limit ?? 12) })
   if (filters.query) search.set('q', filters.query)
   if (filters.category) search.set('category', filters.category)
+  if (filters.tag) search.set('tag', filters.tag)
+  if (filters.month) search.set('month', filters.month)
+  if (filters.page && filters.page > 1) search.set('page', String(filters.page))
   return request<PostsResponse>(`/posts?${search}`, signal)
 }
 

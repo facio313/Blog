@@ -11,6 +11,7 @@ import {
   ArrowLeft,
   ArrowUpRight,
   LayoutGrid,
+  Link2,
   List,
   Menu,
   PenLine,
@@ -43,8 +44,15 @@ import { getMeta, getPost, getPosts, isNotFound } from './api'
 import { AuthorSessionProvider, useAuthorSession } from './AuthorSession'
 import { CategoryLinks } from './CategoryLinks'
 import { motionEase } from './motion'
-import { collectionUrl } from './navigation'
-import type { MetaResponse, PostDetail, PostSummary } from './types'
+import { canonicalPath, collectionUrl } from './navigation'
+import type {
+  InitialNotes,
+  MetaResponse,
+  PostDetail,
+  PostResponse,
+  PostsResponse,
+  PostSummary,
+} from './types'
 
 const AuthorEditor = lazy(() =>
   import('./AuthorEditor').then((module) => ({ default: module.AuthorEditor })),
@@ -52,6 +60,7 @@ const AuthorEditor = lazy(() =>
 
 const emptyMeta: MetaResponse = {
   categories: [],
+  months: [],
   stats: { posts: 0, categories: 0, latestPublishedAt: null },
 }
 
@@ -74,11 +83,13 @@ function BreakableTitle({ value }: { value: string }) {
 }
 
 const shortDate = new Intl.DateTimeFormat('ko-KR', {
+  timeZone: 'Asia/Seoul',
   year: '2-digit',
   month: '2-digit',
   day: '2-digit',
 })
 const longDate = new Intl.DateTimeFormat('ko-KR', {
+  timeZone: 'Asia/Seoul',
   year: 'numeric',
   month: 'long',
   day: 'numeric',
@@ -93,16 +104,49 @@ function setMetaContent(selector: string, content: string): void {
   document.querySelector<HTMLMetaElement>(selector)?.setAttribute('content', content)
 }
 
-function usePageMetadata(title: string, description: string, isArticle = false): void {
-  const location = useLocation()
+function publicBlogBase(): string {
+  return document.documentElement.dataset.publicBase || `${window.location.origin}/blog`
+}
+
+function usePageMetadata(
+  title: string,
+  description: string,
+  isArticle = false,
+  noIndex = false,
+): void {
+  const { pathname, search } = useLocation()
 
   useEffect(() => {
     const fullTitle = title === 'Bonifacio Notes' ? title : `${title} — Bonifacio Notes`
-    const canonical = `${window.location.origin}/blog${location.pathname === '/' ? '/' : location.pathname}`
+    const base = publicBlogBase()
+    const path = canonicalPath(pathname)
+    const canonicalUrl = new URL(`${base}${path}`)
+    if (path === '/' || path === '/notes') {
+      const params = new URLSearchParams(search)
+      for (const key of ['category', 'tag', 'q', 'month', 'page']) {
+        const value = params.get(key)?.trim()
+        if (key === 'page') {
+          const page = Number(value)
+          if (Number.isSafeInteger(page) && page > 1)
+            canonicalUrl.searchParams.set(key, String(page))
+        } else if (value) {
+          canonicalUrl.searchParams.set(key, value)
+        }
+      }
+    }
+    const canonical = canonicalUrl.href
     document.title = fullTitle
     document
       .querySelector<HTMLLinkElement>('link[rel="canonical"]')
       ?.setAttribute('href', canonical)
+    let robots = document.querySelector<HTMLMetaElement>('meta[name="robots"]')
+    if (noIndex && !robots) {
+      robots = document.createElement('meta')
+      robots.name = 'robots'
+      document.head.append(robots)
+    }
+    if (noIndex && robots) robots.content = 'noindex'
+    else robots?.remove()
     setMetaContent('meta[name="description"]', description)
     setMetaContent('meta[property="og:title"]', fullTitle)
     setMetaContent('meta[property="og:description"]', description)
@@ -110,30 +154,35 @@ function usePageMetadata(title: string, description: string, isArticle = false):
     setMetaContent('meta[property="og:type"]', isArticle ? 'article' : 'website')
     setMetaContent('meta[name="twitter:title"]', fullTitle)
     setMetaContent('meta[name="twitter:description"]', description)
-    setMetaContent(
-      'meta[property="og:image"]',
-      isArticle ? '' : `${window.location.origin}/blog/og.png`,
-    )
-    setMetaContent(
-      'meta[name="twitter:image"]',
-      isArticle ? '' : `${window.location.origin}/blog/og.png`,
-    )
-  }, [description, isArticle, location.pathname, title])
+    setMetaContent('meta[property="og:image"]', `${base}/og.png`)
+    setMetaContent('meta[name="twitter:image"]', `${base}/og.png`)
+  }, [description, isArticle, pathname, search, title, noIndex])
+}
+
+// Run after the route (and for articles, its fetched body) is actually mounted.
+function useFragmentScroll(ready = true) {
+  const { hash, state } = useLocation()
+  useEffect(() => {
+    if (!ready || !hash || state?.preserveScroll) return
+    let id: string
+    try {
+      id = decodeURIComponent(hash.slice(1))
+    } catch {
+      return
+    }
+    const frame = requestAnimationFrame(() => document.getElementById(id)?.scrollIntoView())
+    return () => cancelAnimationFrame(frame)
+  }, [ready, hash, state])
 }
 
 function ScrollManager(): null {
   const { pathname, hash, state } = useLocation()
   const previousPathname = useRef(pathname)
-
   useEffect(() => {
-    const pathnameChanged = previousPathname.current !== pathname
-    previousPathname.current = pathname
-    if (state?.preserveScroll) return
-    if (hash) {
-      window.requestAnimationFrame(() => document.querySelector(hash)?.scrollIntoView())
-    } else if (pathnameChanged) {
+    if (previousPathname.current !== pathname && !hash && !state?.preserveScroll) {
       window.scrollTo({ top: 0, behavior: 'instant' })
     }
+    previousPathname.current = pathname
   }, [hash, pathname, state])
   return null
 }
@@ -195,13 +244,19 @@ function SiteChrome({ children, meta, activeCategory, onSearch }: ChromeProps) {
         </button>
       </header>
 
-      <main id="main-content">{children}</main>
+      <main id="main-content" tabIndex={-1}>
+        {children}
+      </main>
 
       <footer className="site-footer">
         <Link to="/">
           b/notes<span aria-hidden="true">.</span>
         </Link>
         <p>계속 배우고, 계속 기록합니다.</p>
+        <nav className="footer-links" aria-label="블로그 구독과 사이트맵">
+          <a href="/blog/feed.xml">RSS 구독</a>
+          <a href="/blog/sitemap.xml">사이트맵</a>
+        </nav>
         <div>
           <span>{meta.stats.posts} public notes</span>
           <span>Seoul · Since 2022</span>
@@ -308,11 +363,25 @@ function MobileIndex({
 
 function SearchDialog({ onClose }: { onClose: () => void }) {
   const reduceMotion = useReducedMotion()
-  const [query, setQuery] = useState('')
-  const [results, setResults] = useState<PostSummary[]>([])
-  const [loading, setLoading] = useState(false)
+  const navigate = useNavigate()
+  const [searchParams] = useSearchParams()
+  const [query, setQuery] = useState(searchParams.get('q') || '')
+  const term = query.trim()
+  const [preview, setPreview] = useState<PostsResponse | null>(null)
+  const [failed, setFailed] = useState(false)
+  const [retry, setRetry] = useState(0)
   const dialogRef = useRef<HTMLDialogElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
+  const search = new URLSearchParams()
+  if (term) search.set('q', term)
+  if (searchParams.get('view') === 'list') search.set('view', 'list')
+  const resultsUrl = `/notes${search.size ? `?${search}` : ''}`
+  const showAll = (event: FormEvent) => {
+    event.preventDefault()
+    if (!term) return
+    onClose()
+    void navigate(resultsUrl, { state: { focusCollection: true } })
+  }
 
   useEffect(() => {
     const dialog = dialogRef.current
@@ -335,22 +404,20 @@ function SearchDialog({ onClose }: { onClose: () => void }) {
   useEffect(() => {
     const controller = new AbortController()
     let active = true
+    setPreview(null)
+    setFailed(false)
     const timer = window.setTimeout(
       () => {
-        setLoading(true)
-        void getPosts(query.trim() ? { query: query.trim() } : { limit: 6 }, controller.signal)
+        void getPosts({ query: term, limit: 6 }, controller.signal)
           .then((response) => {
-            if (active) setResults(response.items)
+            if (active) setPreview(response)
           })
           .catch((error: unknown) => {
             if (error instanceof DOMException && error.name === 'AbortError') return
-            if (active) setResults([])
-          })
-          .finally(() => {
-            if (active) setLoading(false)
+            if (active) setFailed(true)
           })
       },
-      query ? 180 : 0,
+      term ? 180 : 0,
     )
 
     return () => {
@@ -358,7 +425,7 @@ function SearchDialog({ onClose }: { onClose: () => void }) {
       window.clearTimeout(timer)
       controller.abort()
     }
-  }, [query])
+  }, [term, retry])
 
   return (
     <dialog
@@ -392,7 +459,7 @@ function SearchDialog({ onClose }: { onClose: () => void }) {
           </button>
         </header>
         <div className="search-scroll">
-          <form onSubmit={(event: FormEvent) => event.preventDefault()}>
+          <form onSubmit={showAll}>
             <label id="search-title" htmlFor="site-search">
               무엇을 다시 찾고 있나요?
             </label>
@@ -405,17 +472,36 @@ function SearchDialog({ onClose }: { onClose: () => void }) {
                 onChange={(event) => setQuery(event.target.value)}
                 placeholder="Java, HTTP, B-Tree…"
                 autoComplete="off"
+                maxLength={120}
+                enterKeyHint="search"
               />
+              {term ? (
+                <button type="submit" className="search-submit">
+                  전체 결과 보기
+                </button>
+              ) : null}
             </div>
           </form>
-          <div className="search-results" aria-live="polite" aria-busy={loading}>
-            <p className="search-result-label">
-              {loading ? 'Searching…' : query ? `${results.length} results` : 'Recent notes'}
-            </p>
-            {results.map((post, index) => (
+          <div className="search-results" aria-live="polite" aria-busy={!preview && !failed}>
+            {failed ? (
+              <div className="empty-state" role="alert">
+                <p>검색 결과를 불러오지 못했습니다.</p>
+                <button type="button" onClick={() => setRetry((value) => value + 1)}>
+                  다시 시도하기
+                </button>
+              </div>
+            ) : (
+              <p className="search-result-label">
+                {!preview ? 'Searching…' : !term ? 'Recent notes' : `검색 결과 ${preview.total}개`}
+                {preview && term && preview.total > preview.items.length
+                  ? ` · 최근 ${preview.items.length}개`
+                  : ''}
+              </p>
+            )}
+            {preview?.items.map((post, index) => (
               <Link
-                to={`/posts/${post.slug}`}
-                state={{ category: post.category }}
+                to={`/posts/${encodeURIComponent(post.slug)}`}
+                state={{ category: post.category, returnTo: resultsUrl }}
                 onClick={onClose}
                 key={post.slug}
               >
@@ -427,7 +513,7 @@ function SearchDialog({ onClose }: { onClose: () => void }) {
                 <ArrowUpRight aria-hidden="true" />
               </Link>
             ))}
-            {!loading && query && results.length === 0 ? (
+            {term && preview?.total === 0 ? (
               <p className="empty-message">일치하는 기록이 없습니다. 다른 단어로 찾아보세요.</p>
             ) : null}
           </div>
@@ -614,40 +700,103 @@ function HomeIntro({
   )
 }
 
-function NotesIndex({ meta, reading = false }: { meta: MetaResponse; reading?: boolean }) {
+function monthLabel(value: string): string {
+  if (!/^(?!0000)\d{4}-(0[1-9]|1[0-2])$/.test(value)) return '잘못된 발행 월'
+  const [year, month] = value.split('-')
+  return `${year}년 ${Number(month)}월`
+}
+
+function NotesIndex({
+  meta,
+  reading = false,
+  initialNotes = null,
+}: {
+  meta: MetaResponse
+  reading?: boolean
+  initialNotes?: InitialNotes | null
+}) {
+  useFragmentScroll()
   const reduceMotion = useReducedMotion()
   const [searchParams] = useSearchParams()
   const navigate = useNavigate()
-  const { hash, pathname } = useLocation()
+  const { hash, pathname, state } = useLocation()
   const view = searchParams.get('view') === 'list' ? 'list' : 'tiles'
-  const category = searchParams.get('category') || undefined
-  const [posts, setPosts] = useState<PostSummary[]>([])
-  const [loading, setLoading] = useState(true)
+  const category = searchParams.get('category')?.trim() || undefined
+  const query = searchParams.get('q')?.trim() || undefined
+  const tag = searchParams.get('tag')?.trim() || undefined
+  const month = searchParams.get('month') || undefined
+  const months = meta.months ?? []
+  const pageParam = Number(searchParams.get('page'))
+  const page = Number.isSafeInteger(pageParam) && pageParam > 0 ? pageParam : 1
+  const boot =
+    initialNotes &&
+    initialNotes.page === page &&
+    initialNotes.criteria.category === category &&
+    initialNotes.criteria.query === query &&
+    initialNotes.criteria.tag === tag &&
+    initialNotes.criteria.month === month
+      ? initialNotes
+      : null
+  const [results, setResults] = useState<PostsResponse | null>(boot)
+  const [loading, setLoading] = useState(!boot)
   const [failed, setFailed] = useState(false)
+  const indexRef = useRef<HTMLElement>(null)
   const resultsRef = useRef<HTMLDivElement>(null)
   const [pendingHeight, setPendingHeight] = useState(0)
   const CountHeading = reading ? 'h1' : 'p'
+  const pageUrl = (number: number, clear?: 'q' | 'tag') => {
+    const params = new URLSearchParams(searchParams)
+    if (clear) params.delete(clear)
+    if (number > 1) params.set('page', String(number))
+    else params.delete('page')
+    return { pathname, search: params.toString(), hash: '#post-index' }
+  }
   const setView = (next: 'list' | 'tiles') => {
     const params = new URLSearchParams(searchParams)
     if (next === 'list') params.set('view', next)
     else params.delete('view')
     void navigate({ search: params.toString(), hash }, { replace: true, preventScrollReset: true })
   }
+  const selectMonth = (next: string) => {
+    const params = new URLSearchParams(searchParams)
+    if (next) params.set('month', next)
+    else params.delete('month')
+    params.delete('page')
+    void navigate(
+      { pathname, search: params.toString(), hash },
+      { state: { preserveScroll: true } },
+    )
+  }
 
   usePageMetadata(
-    reading ? category || 'All notes' : 'Bonifacio Notes',
+    query
+      ? `“${query}” 검색 결과`
+      : tag
+        ? `#${tag}`
+        : reading
+          ? category || (month ? monthLabel(month) : 'All notes')
+          : month
+            ? monthLabel(month)
+            : 'Bonifacio Notes',
     '개발하며 배운 것, 만든 것, 잊기 전에 적어 둔 것을 다시 읽을 수 있게 정리한 기술 블로그.',
+    false,
+    Boolean(query),
   )
 
   useEffect(() => {
+    if (state?.focusCollection) indexRef.current?.focus({ preventScroll: true })
+  }, [state])
+
+  useEffect(() => {
+    if (boot) return
     const controller = new AbortController()
     let active = true
     setPendingHeight(resultsRef.current?.getBoundingClientRect().height ?? 0)
     setLoading(true)
     setFailed(false)
-    void getPosts(category ? { category } : {}, controller.signal)
+    void getPosts({ category, query, tag, month, page }, controller.signal)
       .then((response) => {
-        if (active) setPosts(response.items)
+        if (active) setResults(response)
       })
       .catch((error: unknown) => {
         if (error instanceof DOMException && error.name === 'AbortError') return
@@ -660,12 +809,13 @@ function NotesIndex({ meta, reading = false }: { meta: MetaResponse; reading?: b
       active = false
       controller.abort()
     }
-  }, [category])
+  }, [boot, category, query, tag, month, page])
 
   const collectionTools = (
     <div className="collection-tools">
       <CountHeading id={reading ? 'post-index-title' : undefined} aria-live="polite">
-        {loading ? '불러오는 중' : `${posts.length} notes`} <span>최신 기록부터</span>
+        {loading ? '불러오는 중' : failed ? '목록 조회 실패' : `${results?.total ?? 0} notes`}{' '}
+        <span>최신 기록부터</span>
       </CountHeading>
       <div className="view-switch" role="group" aria-label="글 보기 방식">
         <button
@@ -695,6 +845,8 @@ function NotesIndex({ meta, reading = false }: { meta: MetaResponse; reading?: b
       <section
         className={`post-index${reading ? ' reading-collection' : ''}`}
         id="post-index"
+        ref={indexRef}
+        tabIndex={-1}
         aria-labelledby="post-index-title"
       >
         {reading ? (
@@ -714,38 +866,116 @@ function NotesIndex({ meta, reading = false }: { meta: MetaResponse; reading?: b
           </>
         )}
 
+        {months.length || month ? (
+          <label className="collection-archive">
+            발행 월
+            <select value={month ?? ''} onChange={(event) => selectMonth(event.target.value)}>
+              <option value="">모든 달</option>
+              {month && !months.some((entry) => entry.month === month) ? (
+                <option value={month}>{monthLabel(month)}</option>
+              ) : null}
+              {months.map((entry) => (
+                <option key={entry.month} value={entry.month}>
+                  {monthLabel(entry.month)} ({entry.count})
+                </option>
+              ))}
+            </select>
+          </label>
+        ) : null}
+        {query || tag ? (
+          <div className="collection-filters">
+            {query ? (
+              <p>
+                “{query}” 검색 결과 <Link to={pageUrl(1, 'q')}>검색 해제</Link>
+              </p>
+            ) : null}
+            {tag ? (
+              <p>
+                #{tag} <Link to={pageUrl(1, 'tag')}>태그 해제</Link>
+              </p>
+            ) : null}
+          </div>
+        ) : null}
         <div ref={resultsRef} style={{ minHeight: loading ? pendingHeight : 0 }}>
           {failed ? (
             <ErrorState />
           ) : loading ? (
             <LoadingRows />
-          ) : posts.length > 0 ? (
+          ) : results && results.items.length > 0 ? (
             <AnimatePresence mode="wait" initial={false}>
               <motion.div
-                key={`${category || 'all'}-${view}`}
+                key={`${category || 'all'}-${view}-${page}`}
                 initial={reduceMotion ? false : { opacity: 0, x: 24 }}
                 animate={{ opacity: 1, x: 0 }}
                 exit={reduceMotion ? { opacity: 0 } : { opacity: 0, x: -20 }}
                 transition={{ duration: reduceMotion ? 0 : 0.2, ease: motionEase }}
               >
-                <PostList posts={posts} view={view} />
+                <PostList
+                  posts={results.items}
+                  view={view}
+                  offset={(results.page - 1) * results.limit}
+                />
               </motion.div>
             </AnimatePresence>
+          ) : page > 1 ? (
+            <div className="empty-state">
+              <p>이 페이지에는 기록이 없습니다.</p>
+              <Link to={pageUrl(1)} state={{ focusCollection: true }}>
+                첫 페이지로 돌아가기
+              </Link>
+            </div>
           ) : (
             <div className="empty-state">
-              <p>이 분류에는 공개된 기록이 아직 없습니다.</p>
+              <p>
+                {query || tag || month
+                  ? '조건에 맞는 기록이 없습니다.'
+                  : category
+                    ? '이 분류에는 공개된 기록이 아직 없습니다.'
+                    : '아직 공개된 기록이 없습니다.'}
+              </p>
               <Link to={collectionUrl(pathname, view)}>모든 기록으로 돌아가기</Link>
             </div>
           )}
         </div>
+        {!failed && !loading && results && results.pages > 1 && page <= results.pages ? (
+          <nav className="collection-pages" aria-label="글 목록 페이지">
+            {page > 1 ? (
+              <Link rel="prev" to={pageUrl(page - 1)} state={{ focusCollection: true }}>
+                이전 페이지
+              </Link>
+            ) : null}
+            <span aria-current="page">
+              {page} / {results.pages} 페이지
+            </span>
+            {page < results.pages ? (
+              <Link rel="next" to={pageUrl(page + 1)} state={{ focusCollection: true }}>
+                다음 페이지
+              </Link>
+            ) : null}
+          </nav>
+        ) : null}
       </section>
     </>
   )
 }
 
-function PostList({ posts, view = 'list' }: { posts: PostSummary[]; view?: 'list' | 'tiles' }) {
+function PostList({
+  posts,
+  view = 'list',
+  offset = 0,
+}: {
+  posts: PostSummary[]
+  view?: 'list' | 'tiles'
+  offset?: number
+}) {
   const reduceMotion = useReducedMotion()
   const [searchParams] = useSearchParams()
+  const location = useLocation()
+  const path = canonicalPath(location.pathname)
+  const returnTo =
+    path === '/' || path === '/notes'
+      ? `${path}${location.search}#post-index`
+      : location.state?.returnTo
   const requestedView = searchParams.get('view')
   const viewQuery =
     requestedView === 'list' || requestedView === 'tiles' ? `?view=${requestedView}` : ''
@@ -771,10 +1001,10 @@ function PostList({ posts, view = 'list' }: { posts: PostSummary[]; view?: 'list
         >
           <Link
             className="post-row"
-            to={`/posts/${post.slug}${viewQuery}`}
-            state={{ category: post.category }}
+            to={`/posts/${encodeURIComponent(post.slug)}${viewQuery}`}
+            state={{ category: post.category, returnTo }}
           >
-            <span className="post-index-number">{String(index + 1).padStart(2, '0')}</span>
+            <span className="post-index-number">{String(offset + index + 1).padStart(2, '0')}</span>
             <span className="post-category">{post.category}</span>
             <span className="post-copy">
               <strong>
@@ -821,25 +1051,47 @@ function ErrorState() {
   )
 }
 
-function PostPage({ onCategoryChange }: { onCategoryChange: (category: string) => void }) {
+function PostPage({
+  onCategoryChange,
+  initialArticle,
+}: {
+  onCategoryChange: (category: string) => void
+  initialArticle: PostResponse | null
+}) {
   const auth = useAuthorSession()
   const reduceMotion = useReducedMotion()
-  const { pathname, search } = useLocation()
-  const indexUrl = collectionUrl(pathname, new URLSearchParams(search).get('view'))
+  const { pathname, search, state: navigationState } = useLocation()
+  const view = new URLSearchParams(search).get('view')
+  const returnTo = navigationState?.returnTo
+  const indexUrl =
+    typeof returnTo === 'string' && /^\/(?:notes)?(?:[?#].*)?$/.test(returnTo)
+      ? returnTo
+      : collectionUrl(pathname, view)
   const { slug = '' } = useParams()
-  const [post, setPost] = useState<PostDetail | null>(null)
-  const [related, setRelated] = useState<PostSummary[]>([])
-  const [state, setState] = useState<'loading' | 'ready' | 'missing' | 'failed'>('loading')
+  const [boot] = useState(() => (initialArticle?.post.slug === slug ? initialArticle : null))
+  const [post, setPost] = useState<PostDetail | null>(boot?.post ?? null)
+  const [related, setRelated] = useState<PostSummary[]>(boot?.related ?? [])
+  const [neighbors, setNeighbors] = useState(boot?.neighbors)
+  const [state, setState] = useState<'loading' | 'ready' | 'missing' | 'failed'>(
+    boot ? 'ready' : 'loading',
+  )
   const { scrollYProgress } = useScroll()
   const progress = useSpring(scrollYProgress, { stiffness: 100, damping: 24, restDelta: 0.001 })
 
+  const failureTitle = state === 'missing' ? '찾을 수 없는 글' : '글을 열지 못했습니다'
   usePageMetadata(
-    post?.title || '기록을 불러오는 중',
-    post?.description || 'Bonifacio Notes의 기술 기록.',
-    Boolean(post),
+    post?.title || (state === 'loading' ? '기록을 불러오는 중' : failureTitle),
+    post?.description || post?.excerpt || 'Bonifacio Notes의 기술 기록.',
+    state === 'ready',
+    state === 'missing' || state === 'failed',
   )
+  useFragmentScroll(state === 'ready')
 
   useEffect(() => {
+    if (boot?.post.slug === slug) {
+      onCategoryChange(boot.post.category)
+      return
+    }
     const controller = new AbortController()
     let active = true
     setState('loading')
@@ -848,6 +1100,7 @@ function PostPage({ onCategoryChange }: { onCategoryChange: (category: string) =
         if (!active) return
         setPost(response.post)
         setRelated(response.related)
+        setNeighbors(response.neighbors)
         onCategoryChange(response.post.category)
         setState('ready')
       })
@@ -859,7 +1112,7 @@ function PostPage({ onCategoryChange }: { onCategoryChange: (category: string) =
       active = false
       controller.abort()
     }
-  }, [onCategoryChange, slug])
+  }, [boot, onCategoryChange, slug])
 
   if (state === 'loading') {
     return (
@@ -920,7 +1173,23 @@ function PostPage({ onCategoryChange }: { onCategoryChange: (category: string) =
                 </Link>
               ) : null}
             </p>
-            <p className="article-description">{post.description}</p>
+            <p className="article-description">{post.description || post.excerpt}</p>
+            <div className="article-tools">
+              {post.tags.length > 0 && (
+                <nav className="article-tags" aria-label="이 글의 태그">
+                  {post.tags.map((tag) => {
+                    const params = new URLSearchParams({ tag })
+                    if (view === 'list') params.set('view', view)
+                    return (
+                      <Link key={tag} to={`/notes?${params}`}>
+                        #{tag}
+                      </Link>
+                    )
+                  })}
+                </nav>
+              )}
+              <ArticlePermalink slug={post.slug} />
+            </div>
           </div>
         </header>
 
@@ -930,8 +1199,30 @@ function PostPage({ onCategoryChange }: { onCategoryChange: (category: string) =
         </div>
 
         <footer className="article-footer">
-          <p className="eyebrow">End of note</p>
-          <h2>여기까지 읽었습니다.</h2>
+          <h2>이어 읽기</h2>
+          {neighbors && (neighbors.previous || neighbors.next) ? (
+            <nav className="article-neighbors" aria-label="전체 기록 순서">
+              {(['previous', 'next'] as const).map((direction) => {
+                const neighbor = neighbors[direction]
+                if (!neighbor) return null
+                const previous = direction === 'previous'
+                const viewQuery = view === 'list' || view === 'tiles' ? `?view=${view}` : ''
+                return (
+                  <Link
+                    key={direction}
+                    rel={previous ? 'prev' : 'next'}
+                    to={`/posts/${encodeURIComponent(neighbor.slug)}${viewQuery}`}
+                    state={{ category: neighbor.category, returnTo: indexUrl }}
+                  >
+                    <small>{previous ? '이전 글' : '다음 글'}</small>
+                    <span>
+                      <BreakableTitle value={neighbor.title} />
+                    </span>
+                  </Link>
+                )
+              })}
+            </nav>
+          ) : null}
           <Link to={indexUrl}>
             다른 기록 펼치기
             <ArrowUpRight aria-hidden="true" />
@@ -954,14 +1245,56 @@ function PostPage({ onCategoryChange }: { onCategoryChange: (category: string) =
   )
 }
 
+function ArticlePermalink({ slug }: { slug: string }) {
+  const url = `${publicBlogBase()}/posts/${encodeURIComponent(slug)}`
+  const [result, setResult] = useState<'idle' | 'copied' | 'manual'>('idle')
+  const input = useRef<HTMLInputElement>(null)
+  useEffect(() => {
+    if (result === 'manual') {
+      input.current?.focus()
+      input.current?.select()
+    }
+  }, [result])
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(url)
+      setResult('copied')
+    } catch {
+      setResult('manual')
+    }
+  }
+  return (
+    <div className="article-permalink">
+      <button type="button" onClick={() => void copy()}>
+        <Link2 size={16} aria-hidden="true" /> 글 주소 복사
+      </button>
+      <span role="status">
+        {result === 'copied'
+          ? '복사했습니다.'
+          : result === 'manual'
+            ? '주소를 선택해 복사하세요.'
+            : ''}
+      </span>
+      {result === 'manual' && (
+        <input ref={input} aria-label="공유할 글 주소" value={url} readOnly />
+      )}
+    </div>
+  )
+}
+
 function ArticleTableOfContents({ html }: { html: string }) {
   const headings = useMemo(() => {
     const parsed = new DOMParser().parseFromString(html, 'text/html')
-    return [...parsed.querySelectorAll<HTMLHeadingElement>('h2[id], h3[id]')].map((heading) => ({
-      id: heading.id,
-      text: heading.textContent || heading.id,
-      level: heading.tagName === 'H3' ? 3 : 2,
-    }))
+    const sections = Array.from(
+      parsed.querySelectorAll<HTMLHeadingElement>('h1[id], h2[id], h3[id], h4[id], h5[id], h6[id]'),
+      (heading) => ({
+        id: heading.id,
+        text: heading.textContent || heading.id,
+        level: Number(heading.tagName.slice(1)),
+      }),
+    )
+    const topLevel = sections.reduce((level, section) => Math.min(level, section.level), 6)
+    return sections.map((section) => ({ ...section, isSubheading: section.level > topLevel }))
   }, [html])
 
   if (headings.length < 2) return <aside className="article-aside empty" aria-hidden="true" />
@@ -971,7 +1304,7 @@ function ArticleTableOfContents({ html }: { html: string }) {
         <p className="eyebrow">On this note</p>
         <ol>
           {headings.map((heading) => (
-            <li className={heading.level === 3 ? 'is-subheading' : ''} key={heading.id}>
+            <li className={heading.isSubheading ? 'is-subheading' : ''} key={heading.id}>
               <a href={`#${heading.id}`}>{heading.text}</a>
             </li>
           ))}
@@ -984,7 +1317,7 @@ function ArticleTableOfContents({ html }: { html: string }) {
         </summary>
         <ol>
           {headings.map((heading) => (
-            <li className={heading.level === 3 ? 'is-subheading' : ''} key={heading.id}>
+            <li className={heading.isSubheading ? 'is-subheading' : ''} key={heading.id}>
               <a href={`#${heading.id}`}>{heading.text}</a>
             </li>
           ))}
@@ -995,7 +1328,7 @@ function ArticleTableOfContents({ html }: { html: string }) {
 }
 
 function NotFoundPage() {
-  usePageMetadata('404', '요청한 Bonifacio Notes 페이지를 찾을 수 없습니다.')
+  usePageMetadata('404', '요청한 Bonifacio Notes 페이지를 찾을 수 없습니다.', false, true)
   return (
     <div className="article-state">
       <p className="eyebrow">404 / Off the index</p>
@@ -1006,7 +1339,12 @@ function NotFoundPage() {
 }
 
 function WritePage({ onPublished }: { onPublished: () => void }) {
-  usePageMetadata('글쓰기', 'Markdown으로 기록하고, 초안을 보관하고, 글을 발행하는 개인 작업실.')
+  usePageMetadata(
+    '글쓰기',
+    'Markdown으로 기록하고, 초안을 보관하고, 글을 발행하는 개인 작업실.',
+    false,
+    true,
+  )
   return (
     <Suspense
       fallback={
@@ -1020,14 +1358,31 @@ function WritePage({ onPublished }: { onPublished: () => void }) {
   )
 }
 
-export default function App() {
+export default function App({
+  initialArticle = null,
+  initialNotes = null,
+}: {
+  initialArticle?: PostResponse | null
+  initialNotes?: InitialNotes | null
+}) {
   const location = useLocation()
+  const entryPath = useRef(location.pathname)
+  const [entryArticle, setEntryArticle] = useState(initialArticle)
+  const entryKey = useRef(location.key)
+  const [entryNotes, setEntryNotes] = useState(initialNotes)
+  const onFirstEntry = location.key === entryKey.current
+  useEffect(() => {
+    if (!onFirstEntry) setEntryNotes(null)
+  }, [onFirstEntry])
+  useEffect(() => {
+    if (location.pathname !== entryPath.current) setEntryArticle(null)
+  }, [location.pathname])
   const reduceMotion = useReducedMotion()
   const [publicationRevision, setPublicationRevision] = useState(0)
   const meta = useMeta(publicationRevision)
   const onPublished = useCallback(() => setPublicationRevision((value) => value + 1), [])
   const isArticle = location.pathname.startsWith('/posts/')
-  const isReading = isArticle || location.pathname === '/notes'
+  const isReading = isArticle || canonicalPath(location.pathname) === '/notes'
   const [articleCategory, setArticleCategory] = useState<{
     pathname: string
     category: string
@@ -1047,7 +1402,9 @@ export default function App() {
     : new URLSearchParams(location.search).get('category') || undefined
   const [searchOpen, setSearchOpen] = useState(false)
   const searchReturnFocusRef = useRef<HTMLElement | null>(null)
+  const searchStartedAt = useRef(location.key)
   const openSearch = useCallback(() => {
+    searchStartedAt.current = location.key
     const activeElement = document.activeElement
     searchReturnFocusRef.current =
       activeElement instanceof HTMLElement &&
@@ -1057,17 +1414,22 @@ export default function App() {
         ? activeElement
         : document.querySelector<HTMLElement>('.search-trigger')
     setSearchOpen(true)
-  }, [])
+  }, [location.key])
   const closeSearch = useCallback(() => {
     setSearchOpen(false)
   }, [])
   const restoreSearchFocus = useCallback(() => {
     window.requestAnimationFrame(() => {
-      const returnTarget = searchReturnFocusRef.current
-      if (returnTarget?.isConnected) returnTarget.focus({ preventScroll: true })
+      const target =
+        searchStartedAt.current === location.key
+          ? searchReturnFocusRef.current
+          : (document.getElementById('post-index') ?? document.getElementById('main-content'))
+      if (target?.isConnected && !document.querySelector('dialog[open]')) {
+        target.focus({ preventScroll: true })
+      }
       searchReturnFocusRef.current = null
     })
-  }, [])
+  }, [location.key])
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -1113,11 +1475,22 @@ export default function App() {
             >
               <Routes location={location}>
                 <Route path="/" element={<NotesIndex meta={meta} />} />
-                <Route path="/notes" element={<NotesIndex meta={meta} reading />} />
+                <Route
+                  path="/notes"
+                  element={
+                    <NotesIndex
+                      meta={meta}
+                      reading
+                      initialNotes={onFirstEntry ? entryNotes : null}
+                    />
+                  }
+                />
                 <Route path="/write" element={<WritePage onPublished={onPublished} />} />
                 <Route
                   path="/posts/:slug"
-                  element={<PostPage onCategoryChange={onCategoryChange} />}
+                  element={
+                    <PostPage onCategoryChange={onCategoryChange} initialArticle={entryArticle} />
+                  }
                 />
                 <Route path="*" element={<NotFoundPage />} />
               </Routes>

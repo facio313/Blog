@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { MemoryRouter, useLocation } from 'react-router-dom'
+import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import App from './App'
 
@@ -16,6 +16,10 @@ const summary = {
 
 const meta = {
   categories: [{ name: 'Java', count: 1 }],
+  months: [
+    { month: '2023-03', count: 1 },
+    { month: '2022-12', count: 2 },
+  ],
   stats: { posts: 1, categories: 1, latestPublishedAt: summary.publishedAt },
 }
 
@@ -86,6 +90,7 @@ describe('Bonifacio Notes app', () => {
         <App />
       </MemoryRouter>,
     )
+    await act(async () => vi.dynamicImportSettled())
     expect(
       await screen.findByRole('heading', { name: '작업실을 열지 못했습니다.' }),
     ).toBeInTheDocument()
@@ -234,6 +239,167 @@ describe('Bonifacio Notes app', () => {
     await waitFor(() => expect(screen.getByRole('button', { name: '검색 열기' })).toHaveFocus())
   })
 
+  it('opens a shareable full search and follows the next page beyond the preview', async () => {
+    const fetchMock = installFetchMock()
+    const originalFetch = fetchMock.getMockImplementation()!
+    const items = Array.from({ length: 13 }, (_, i) => ({
+      ...summary,
+      slug: `match-${i + 1}`,
+      title: `검색 글 ${i + 1}번`,
+    }))
+    fetchMock.mockImplementation((input: RequestInfo | URL) => {
+      const url = new URL(String(input), 'http://localhost')
+      if (url.pathname !== '/blog/api/posts' || !url.searchParams.has('q'))
+        return originalFetch(input)
+      const page = Number(url.searchParams.get('page') || 1)
+      const limit = Number(url.searchParams.get('limit'))
+      return Promise.resolve(
+        jsonResponse({
+          items: items.slice((page - 1) * limit, page * limit),
+          total: items.length,
+          page,
+          limit,
+          pages: Math.ceil(items.length / limit),
+        }),
+      )
+    })
+    render(
+      <MemoryRouter basename="/blog/" initialEntries={['/blog/?view=list']}>
+        <App />
+        <LocationProbe />
+      </MemoryRouter>,
+    )
+    fireEvent.click(screen.getByRole('button', { name: '검색 열기' }))
+    const input = await screen.findByRole('textbox')
+    fireEvent.change(input, { target: { value: 'Git & 태그' } })
+    expect(await screen.findByText('검색 결과 13개 · 최근 6개')).toBeInTheDocument()
+    fireEvent.submit(input.closest('form')!)
+    await screen.findByRole('link', { name: /검색 글 12번/ })
+    expect(screen.getByLabelText('current-url')).toHaveAttribute('data-pathname', '/notes')
+    expect(screen.getByRole('button', { name: '목록 보기' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    )
+    expect(screen.queryByRole('link', { name: /검색 글 13번/ })).not.toBeInTheDocument()
+    await waitFor(() => expect(document.getElementById('post-index')).toHaveFocus())
+    const next = screen.getByRole('link', { name: '다음 페이지' })
+    const url = new URL(next.getAttribute('href')!, 'http://localhost')
+    expect(url.searchParams.get('q')).toBe('Git & 태그')
+    expect(url.searchParams.get('page')).toBe('2')
+    expect(url.searchParams.get('view')).toBe('list')
+    fireEvent.click(next)
+    const finalArticle = await screen.findByRole('link', { name: /검색 글 13번/ })
+    expect(finalArticle.querySelector('.post-index-number')).toHaveTextContent('13')
+    expect(screen.getByText('2 / 2 페이지')).toHaveAttribute('aria-current', 'page')
+    expect(screen.queryByRole('link', { name: '다음 페이지' })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('link', { name: '이전 페이지' }))
+    await screen.findByRole('link', { name: /검색 글 12번/ })
+    expect(screen.queryByRole('link', { name: '이전 페이지' })).not.toBeInTheDocument()
+  })
+
+  it('restores the monthly archive, retains other filters, and starts a changed month on page one', async () => {
+    const fetchMock = installFetchMock()
+    render(
+      <MemoryRouter
+        basename="/blog/"
+        initialEntries={['/blog/notes?category=Java&tag=test&q=map&view=list&month=2022-12&page=2']}
+      >
+        <App />
+        <LocationProbe />
+      </MemoryRouter>,
+    )
+    const archive = await screen.findByRole('combobox', { name: '발행 월' })
+    expect(archive).toHaveValue('2022-12')
+    await screen.findByRole('option', { name: '2023년 3월 (1)' })
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/blog/api/posts?limit=12&q=map&category=Java&tag=test&month=2022-12&page=2',
+      expect.any(Object),
+    )
+    fireEvent.change(archive, { target: { value: '2023-03' } })
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(
+        '/blog/api/posts?limit=12&q=map&category=Java&tag=test&month=2023-03',
+        expect.any(Object),
+      ),
+    )
+    expect(screen.getByLabelText('current-url').textContent).toBe(
+      '?category=Java&tag=test&q=map&view=list&month=2023-03',
+    )
+    expect(screen.getByRole('link', { name: 'Java 01' })).toHaveAttribute(
+      'href',
+      '/blog/notes?category=Java&month=2023-03&q=map&tag=test&view=list',
+    )
+    fireEvent.change(archive, { target: { value: '' } })
+    await waitFor(() =>
+      expect(screen.getByLabelText('current-url').textContent).toBe(
+        '?category=Java&tag=test&q=map&view=list',
+      ),
+    )
+  })
+
+  it('restores a combined tag, search and page from a URL and recovers an empty page', async () => {
+    const fetchMock = installFetchMock()
+    const originalFetch = fetchMock.getMockImplementation()!
+    fetchMock.mockImplementation((input: RequestInfo | URL) => {
+      const url = new URL(String(input), 'http://localhost')
+      if (url.searchParams.get('page') !== '9') return originalFetch(input)
+      return Promise.resolve(jsonResponse({ items: [], total: 1, limit: 12, page: 9, pages: 1 }))
+    })
+    render(
+      <MemoryRouter
+        basename="/blog/"
+        initialEntries={['/blog/notes?tag=C%2B%2B&q=map&view=list&page=9']}
+      >
+        <App />
+        <LocationProbe />
+      </MemoryRouter>,
+    )
+    const first = await screen.findByRole('link', { name: '첫 페이지로 돌아가기' })
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/blog/api/posts?limit=12&q=map&tag=C%2B%2B&page=9',
+      expect.any(Object),
+    )
+    expect(first).toHaveAttribute('href', '/blog/notes?tag=C%2B%2B&q=map&view=list#post-index')
+    fireEvent.click(first)
+    await screen.findByRole('link', { name: /테스트 기록/ })
+    expect(screen.getByRole('link', { name: '태그 해제' })).toHaveAttribute(
+      'href',
+      '/blog/notes?q=map&view=list#post-index',
+    )
+    expect(screen.getByRole('link', { name: '검색 해제' })).toHaveAttribute(
+      'href',
+      '/blog/notes?tag=C%2B%2B&view=list#post-index',
+    )
+  })
+
+  it('distinguishes a failed search from no matches and allows an in-place retry', async () => {
+    const fetchMock = installFetchMock()
+    const originalFetch = fetchMock.getMockImplementation()!
+    let failed = false
+    fetchMock.mockImplementation((input: RequestInfo | URL) => {
+      if (!failed && String(input).includes('q=Java')) {
+        failed = true
+        return Promise.resolve(jsonResponse({}, 503))
+      }
+      return originalFetch(input)
+    })
+    render(
+      <MemoryRouter basename="/blog/" initialEntries={['/blog/']}>
+        <App />
+      </MemoryRouter>,
+    )
+    fireEvent.click(screen.getByRole('button', { name: '검색 열기' }))
+    const dialog = await screen.findByRole('dialog')
+    fireEvent.change(within(dialog).getByRole('textbox'), { target: { value: 'Java' } })
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+      '검색 결과를 불러오지 못했습니다.',
+    )
+    expect(within(dialog).queryByText(/일치하는 기록이 없습니다/)).not.toBeInTheDocument()
+    fireEvent.click(within(dialog).getByRole('button', { name: '다시 시도하기' }))
+    expect(await within(dialog).findByRole('link', { name: /테스트 기록/ })).toBeInTheDocument()
+    expect(within(dialog).getByRole('textbox')).toHaveValue('Java')
+  })
+
   it('returns focus to the hero search control after the dialog exit finishes', async () => {
     installFetchMock()
     render(
@@ -252,7 +418,7 @@ describe('Bonifacio Notes app', () => {
     await waitFor(() => expect(trigger).toHaveFocus())
   })
 
-  it('renders a sanitized article route and clears the index OG image', async () => {
+  it('renders a sanitized article route with its own share title and canonical address', async () => {
     installFetchMock()
     render(
       <MemoryRouter basename="/blog/" initialEntries={['/blog/posts/test-note']}>
@@ -291,7 +457,225 @@ describe('Bonifacio Notes app', () => {
     expect(document.querySelector('.article-content pre')).toBeInTheDocument()
     expect(document.querySelector('.article-content table')).toBeInTheDocument()
     expect(document.title).toBe('테스트 기록 — Bonifacio Notes')
-    expect(document.querySelector('meta[property="og:image"]')).toHaveAttribute('content', '')
+    expect(document.querySelector('meta[property="og:url"]')).toHaveAttribute(
+      'content',
+      `${location.origin}/blog/posts/test-note`,
+    )
+    expect(document.querySelector('meta[property="og:image"]')).toHaveAttribute(
+      'content',
+      `${location.origin}/blog/og.png`,
+    )
+    expect(screen.getByRole('link', { name: '#test' })).toHaveAttribute(
+      'href',
+      '/blog/notes?tag=test',
+    )
+  })
+
+  it('copies the permanent article address without list options and offers selectable text when clipboard access fails', async () => {
+    installFetchMock()
+    const writeText = vi
+      .fn()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error('denied'))
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
+    try {
+      render(
+        <MemoryRouter
+          basename="/blog/"
+          initialEntries={['/blog/posts/test-note?view=list#details']}
+        >
+          <App />
+        </MemoryRouter>,
+      )
+      const button = await screen.findByRole('button', { name: '글 주소 복사' })
+      fireEvent.click(button)
+      expect(await screen.findByText('복사했습니다.')).toBeInTheDocument()
+      const url = `${location.origin}/blog/posts/test-note`
+      expect(writeText).toHaveBeenCalledWith(url)
+      fireEvent.click(button)
+      const field = await screen.findByRole('textbox', { name: '공유할 글 주소' })
+      expect(field).toHaveValue(url)
+      expect(field).toHaveFocus()
+    } finally {
+      Reflect.deleteProperty(navigator, 'clipboard')
+    }
+  })
+
+  it('restores an encoded section link when the fetched article has mounted', async () => {
+    installFetchMock()
+    const heading = '2-단계'
+    const html = `<h1 id="start">시작</h1><h4 id="${heading}">2단계</h4><p>본문</p>`
+    const fetcher = vi.mocked(fetch)
+    const previous = fetcher.getMockImplementation()!
+    fetcher.mockImplementation(async (url, init) =>
+      String(url).includes('/posts/test-note')
+        ? jsonResponse({
+            post: {
+              ...summary,
+              contentHtml: html,
+              contentFormat: 'markdown',
+              sourcePath: 'test.md',
+            },
+            related: [],
+          })
+        : previous(url, init),
+    )
+    render(
+      <MemoryRouter
+        basename="/blog/"
+        initialEntries={[`/blog/posts/test-note#${encodeURIComponent(heading)}`]}
+      >
+        <App />
+      </MemoryRouter>,
+    )
+    const target = await screen.findByRole('heading', { name: '2단계' })
+    const toc = screen.getByRole('complementary', { name: '이 글의 목차' })
+    expect(within(toc).getByRole('link', { name: '시작' })).toHaveAttribute('href', '#start')
+    expect(within(toc).getByRole('link', { name: '2단계' }).parentElement).toHaveClass(
+      'is-subheading',
+    )
+    await waitFor(() =>
+      expect(vi.mocked(Element.prototype.scrollIntoView).mock.contexts).toContain(target),
+    )
+  })
+
+  it('uses the matching initial collection once, fetching new results for navigation and browser back', async () => {
+    const fetcher = installFetchMock()
+    const requests = () => fetcher.mock.calls.filter(([url]) => String(url).includes('/api/posts?'))
+    const initialNotes = {
+      criteria: { category: 'Java', tag: 'test', query: 'map', month: '2023-03' },
+      items: [{ ...summary, title: '첫 목록의 기록' }],
+      page: 2,
+      pages: 3,
+      limit: 12,
+      total: 35,
+    }
+    function BackButton() {
+      const navigate = useNavigate()
+      return <button onClick={() => void navigate(-1)}>테스트 뒤로 가기</button>
+    }
+    render(
+      <MemoryRouter
+        basename="/blog/"
+        initialEntries={[
+          '/blog/notes/?page=02&q=%20map%20&month=2023-03&category=%20Java%20&tag=test&view=list',
+        ]}
+      >
+        <App initialNotes={initialNotes} />
+        <BackButton />
+      </MemoryRouter>,
+    )
+    expect(screen.getByRole('link', { name: /첫 목록의 기록/ })).toBeInTheDocument()
+    expect(document.querySelector('.article-category-nav')).toBeInTheDocument()
+    expect(document.querySelector('link[rel="canonical"]')).toHaveAttribute(
+      'href',
+      `${location.origin}/blog/notes?category=Java&tag=test&q=map&month=2023-03&page=2`,
+    )
+    expect(requests()).toHaveLength(0)
+    fireEvent.click(screen.getByRole('link', { name: '다음 페이지' }))
+    await screen.findByRole('link', { name: /테스트 기록/ })
+    expect(requests()).toHaveLength(1)
+    expect(String(requests()[0]?.[0])).toContain('page=3')
+    fireEvent.click(screen.getByRole('button', { name: '테스트 뒤로 가기' }))
+    await waitFor(() => expect(requests()).toHaveLength(2))
+    expect(String(requests()[1]?.[0])).toContain('page=2')
+    expect(await screen.findByRole('link', { name: /테스트 기록/ })).toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: /첫 목록의 기록/ })).not.toBeInTheDocument()
+  })
+
+  it('fetches a collection when the snapshot describes a different filter', async () => {
+    const fetcher = installFetchMock()
+    render(
+      <MemoryRouter basename="/blog/" initialEntries={['/blog/notes?tag=current']}>
+        <App
+          initialNotes={{
+            criteria: { tag: 'other' },
+            items: [],
+            page: 1,
+            pages: 1,
+            limit: 12,
+            total: 0,
+          }}
+        />
+      </MemoryRouter>,
+    )
+    await screen.findByRole('link', { name: /테스트 기록/ })
+    expect(fetcher).toHaveBeenCalledWith('/blog/api/posts?limit=12&tag=current', expect.anything())
+  })
+
+  it('uses the initial public HTML for the first visit and fetches fresh content after returning', async () => {
+    const fetcher = installFetchMock()
+    const initialArticle = {
+      post: {
+        ...summary,
+        title: '첫 응답 제목',
+        contentHtml: '<p>첫 응답 본문</p>',
+        contentFormat: 'markdown' as const,
+        sourcePath: 'test.md',
+      },
+      related: [],
+      neighbors: {
+        previous: null,
+        next: { slug: 'plain-note', title: '다음 공개 기록', category: 'Java' },
+      },
+    }
+    render(
+      <MemoryRouter basename="/blog/" initialEntries={['/blog/posts/test-note']}>
+        <App initialArticle={initialArticle} />
+      </MemoryRouter>,
+    )
+    expect(screen.getByRole('heading', { name: '첫 응답 제목' })).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: '다음 글 다음 공개 기록' })).toHaveAttribute(
+      'href',
+      '/blog/posts/plain-note',
+    )
+    expect(fetcher).not.toHaveBeenCalledWith(
+      expect.stringContaining('/posts/test-note'),
+      expect.anything(),
+    )
+    fireEvent.click(screen.getByRole('link', { name: 'Index' }))
+    fireEvent.click(await screen.findByRole('link', { name: /테스트 기록/ }))
+    expect(await screen.findByRole('heading', { name: '테스트 기록' })).toBeInTheDocument()
+  })
+
+  it('moves to an adjacent article and returns to the originating filtered collection', async () => {
+    const fetcher = installFetchMock()
+    const original = fetcher.getMockImplementation()!
+    fetcher.mockImplementation(async (input: RequestInfo | URL) => {
+      const response = await original(input)
+      if (!String(input).includes('/posts/test-note')) return response
+      return jsonResponse({
+        ...(await response.json()),
+        neighbors: {
+          previous: null,
+          next: { slug: 'plain-note', title: '목차 없는 기록', category: 'Java' },
+        },
+      })
+    })
+    const returnTo = '/notes?tag=test&view=list&page=2#post-index'
+    render(
+      <MemoryRouter
+        basename="/blog/"
+        initialEntries={[
+          { pathname: '/blog/posts/test-note', search: '?view=list', state: { returnTo } },
+        ]}
+      >
+        <App />
+        <LocationProbe />
+      </MemoryRouter>,
+    )
+    const next = await screen.findByRole('link', { name: '다음 글 목차 없는 기록' })
+    expect(next).toHaveAttribute('rel', 'next')
+    expect(next).toHaveAttribute('href', '/blog/posts/plain-note?view=list')
+    fireEvent.click(next)
+    await screen.findByRole('heading', { name: '목차 없는 기록' })
+    const back = screen.getByRole('link', { name: 'Index' })
+    expect(back).toHaveAttribute('href', `/blog${returnTo}`)
+    fireEvent.click(back)
+    await screen.findByRole('link', { name: '태그 해제' })
+    expect(screen.getByLabelText('current-url')).toHaveTextContent(
+      '?tag=test&view=list&page=2#post-index',
+    )
   })
 
   it('keeps the reading frame while browsing categories, switching views, and reopening a post', async () => {
