@@ -1,7 +1,7 @@
-import { load } from 'cheerio'
 import hljs from 'highlight.js/lib/common'
 import { Marked } from 'marked'
 import { markedHighlight } from 'marked-highlight'
+import { type DefaultTreeAdapterTypes as Dom, parse, parseFragment, serialize } from 'parse5'
 import sanitizeHtml from 'sanitize-html'
 import type { ContentFormat } from '../types.js'
 
@@ -63,11 +63,51 @@ function slugifyHeading(value: string): string {
   return slug || 'section'
 }
 
+const hiddenText = new Set(['script', 'style', 'noscript'])
+const excludedBodyTags = new Set([
+  ...hiddenText,
+  'iframe',
+  'object',
+  'embed',
+  'form',
+  'meta',
+  'link',
+])
+
+// Walk parsed HTML in document order without recursive calls for nested content.
+function* descendants(root: Dom.ParentNode): Generator<Dom.ChildNode> {
+  const stack = [root.childNodes.values()]
+  while (stack.length) {
+    const next = stack.at(-1)?.next()
+    if (!next || next.done) {
+      stack.pop()
+      continue
+    }
+    const node = next.value
+    yield node
+    if ('childNodes' in node) stack.push(node.childNodes.values())
+  }
+}
+
+function textContent(root: Dom.ParentNode): string {
+  let text = ''
+  for (const node of descendants(root)) {
+    if ('value' in node) text += node.value
+  }
+  return text
+}
+
 function extractHtmlBody(input: string): string {
-  const $ = load(input)
-  $('script, style, noscript, iframe, object, embed, form, meta, link').remove()
-  const body = $('body')
-  return body.length > 0 ? body.html() || '' : $.root().html() || ''
+  const document = parse(input)
+  let body: Dom.ParentNode = document
+  for (const node of descendants(document)) {
+    if (!('tagName' in node)) continue
+    if (node.tagName === 'body') body = node
+    node.childNodes = node.childNodes.filter(
+      (child) => !('tagName' in child) || !excludedBodyTags.has(child.tagName),
+    )
+  }
+  return serialize(body)
 }
 
 function plainTextToHtml(input: string): string {
@@ -123,13 +163,13 @@ function sanitize(input: string): string {
 }
 
 function addHeadingIds(input: string): string {
-  const $ = load(input, null, false)
+  const fragment = parseFragment(input)
   const occurrences = new Map<string, number>()
   const usedIds = new Set<string>()
 
-  $('h1, h2, h3, h4, h5, h6').each((_index, element) => {
-    const heading = $(element)
-    const base = slugifyHeading(heading.text())
+  for (const heading of descendants(fragment)) {
+    if (!('tagName' in heading) || !/^h[1-6]$/.test(heading.tagName)) continue
+    const base = slugifyHeading(textContent(heading))
     let count = (occurrences.get(base) ?? 0) + 1
     let id = count === 1 ? base : `${base}-${count}`
     while (usedIds.has(id)) {
@@ -138,10 +178,12 @@ function addHeadingIds(input: string): string {
     }
     occurrences.set(base, count)
     usedIds.add(id)
-    heading.attr('id', id)
-  })
+    const existing = heading.attrs.find((attr) => attr.name === 'id')
+    if (existing) existing.value = id
+    else heading.attrs.push({ name: 'id', value: id })
+  }
 
-  return $.html()
+  return serialize(fragment)
 }
 
 export function renderContent(input: string, format: ContentFormat): string {
@@ -156,7 +198,9 @@ export function renderContent(input: string, format: ContentFormat): string {
 }
 
 export function stripMarkup(input: string): string {
-  const $ = load(input)
-  $('script, style, noscript').remove()
-  return $.root().text().replace(/\s+/g, ' ').trim()
+  const document = parse(input)
+  for (const node of descendants(document)) {
+    if ('tagName' in node && hiddenText.has(node.tagName)) node.childNodes = []
+  }
+  return textContent(document).replace(/\s+/g, ' ').trim()
 }

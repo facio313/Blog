@@ -399,6 +399,14 @@ List<String>
     expect(rendered).not.toContain('private')
   })
 
+  it('keeps nested heading text and discards original IDs and hidden text', () => {
+    const html = '<h2 id="old">가 <em>나</em> &amp; 다</h2><p>본문<style>hidden</style></p>'
+    const rendered = renderContent(html, 'html')
+    expect(rendered).toContain('<h2 id="가-나-다">가 <em>나</em> &amp; 다</h2>')
+    expect(stripMarkup(html)).toBe('가 나 & 다본문')
+    expect(stripMarkup(rendered)).toBe('가 나 & 다본문')
+  })
+
   it('escapes plain text and produces stable searchable text', () => {
     const rendered = renderContent('<script>text only</script>\n\n두 번째 문단', 'text')
 
