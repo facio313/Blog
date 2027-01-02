@@ -87,3 +87,6 @@ jobs:
           bash -n .github/scripts/smoke-runtime-images.sh
           docker compose config --quiet
           docker compose --file docker-compose.prod.yml config --quiet
+          export BLOG_SERVER_IMAGE="ghcr.io/facio313/blog-server:$BLOG_IMAGE_TAG"
+          export BLOG_WEB_IMAGE="ghcr.io/facio313/blog-web:$BLOG_IMAGE_TAG"
+          sh scripts/render-host-compose.sh | docker compose -p blog -f - config --quiet

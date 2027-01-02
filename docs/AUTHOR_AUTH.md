@@ -1,6 +1,6 @@
 # Markdown 작성 권한과 Bonifacio 연결
 
-이 문서는 저장소의 구현과 운영 적용 절차를 설명한다. 현재 서버에 적용됐다는 증거는 아니다. 이 작업에서 운영 배포, 서버 재시작, 비밀값 생성·교체, 사용자 권한 변경은 실행하지 않았다.
+이 문서는 작성자 인증 계약과 운영 적용 절차를 설명한다. 실행 중인 서비스의 적용 여부는 아래의 응답 검사로 확인한다.
 
 ## 권한 계약
 
@@ -40,6 +40,7 @@ Blog 저장소:
 
 - `docker-compose.prod.yml`: 작성자 기본값 `cks`, 비밀값 환경 변수 또는 컨테이너 내부 파일 경로 지원. 로컬 작성 우회는 항상 꺼진다.
 - `docker-compose.author.yml`: 운영자 소유 비밀 파일을 읽기 전용 Docker secret으로 연결하는 선택적 구성. 이 파일을 사용하지 않는 기존 공개 배포에는 없는 파일의 마운트를 강제하지 않는다.
+- `scripts/render-host-compose.sh`는 운영용 Compose와 작성자 전용 파일 마운트를 한 파일로 합친다. 호스트 배포기가 지정하는 두 이미지 변수를 유지하고 비밀값은 출력에 포함하지 않는다. 서버의 건강 검사는 공개 API와 비로그인 작성자 세션의 `401 login_required` 응답을 함께 확인한다.
 - `.env.example`: 필요한 변수 이름만 기록하며 실제 비밀값은 포함하지 않는다.
 
 Bonifacio 저장소(`../Bonifacio`):
@@ -47,6 +48,18 @@ Bonifacio 저장소(`../Bonifacio`):
 - `ops/sso/configuration.yml`: `/blog/api/author/`에 `user:cks` 허용 규칙과 후속 거절 규칙을 추가한다.
 - `ops/sso/nginx/blog-public.conf`: 작성 API만 Authelia 인증 후 루프백 API 포트 `9176`으로 보낸다. 공개 페이지는 기존 웹 포트 `5176`을 사용하고 사용자·쿠키·비밀 헤더를 제거한다.
 - `ops/sso/sync_edge_secrets.py blog`: `/home/cks/.config/blog/sso-edge-secret`과 `/etc/nginx/snippets/blog-edge-secret.conf`를 같은 값으로 생성하거나 재사용한다. 기존 값을 출력하거나 암묵적으로 교체하지 않는다.
+
+## 단일 파일을 읽는 호스트 배포기
+
+RPi의 제한 배포기는 배포와 복구 모두 `/etc/portfolio-deploy/blog.compose.yml`을 사용한다. 아래 절차에서 파일 방식을 선택하면 1단계의 비밀 파일을 먼저 준비한다. 다음 명령으로 `cks` 계정에서 단일 구성 파일을 생성하고 검사한다. 두 이미지 변수에는 배포할 커밋의 이미지 주소가 필요하다.
+
+```sh
+candidate=$(mktemp)
+sh scripts/render-host-compose.sh > "$candidate"
+docker compose -p blog --env-file /home/cks/.config/blog/production.env -f "$candidate" config --quiet
+```
+
+기존 파일을 백업한 뒤 배포 잠금을 잡고 검증한 파일을 root 소유로 설치한다. 공용 배포기에는 변경이 필요 없다. GitHub Actions가 이미지 배포만 수행하므로 이 파일은 서버 설정 변경 시 별도로 갱신한다.
 
 ## 승인 후 운영자 적용 순서
 
@@ -56,8 +69,8 @@ Bonifacio 저장소(`../Bonifacio`):
 2. 비밀값 전달 방식 중 하나를 선택한다.
    - **파일 권장:** `BLOG_SSO_EDGE_SECRET_HOST_FILE=/home/cks/.config/blog/sso-edge-secret`을 설정하고, 배포·검증·롤백 모두 `docker-compose.prod.yml`과 `docker-compose.author.yml`을 함께 사용한다. 추가 구성은 컨테이너에 `/run/secrets/blog_sso_edge_secret`을 읽기 전용으로 연결하고 보조 그룹 `0`을 부여한다. 기존 루트리스 Docker의 파일 소유권 매핑에서 읽을 수 있어야 하며, 파일을 공개 권한으로 바꾸지 않는다.
    - **환경 변수 대안:** 기존 배포기가 `docker-compose.prod.yml`만 처리한다면 운영자의 비공개 환경에서 `BLOG_SSO_EDGE_SECRET`에 동일한 값을 공급하고 `BLOG_SSO_EDGE_SECRET_FILE`은 비운다. 비밀값을 명령 인자·로그·문서·커밋에 노출하지 않는다. 두 방식을 동시에 설정하면 서버는 거절한다.
-3. 운영 Blog의 `BLOG_AUTHOR_USERNAME=cks`, `BLOG_PUBLIC_BASE_URL=https://bonifacio.work/blog`, `PORTFOLIO_BRANCH=main`, `PORTFOLIO_AUTH_MODE=sso`를 확인한다. 파일 방식을 사용하는 경우, 제한된 배포기도 같은 두 Compose 파일을 사용하도록 승인된 서버 작업에 포함해야 한다. 기존 단일 파일 배포 명령은 추가 구성을 자동으로 읽지 않는다.
-4. 최종 Compose 구성은 값을 출력하지 않고 검사한다.
+3. 운영 Blog의 `BLOG_AUTHOR_USERNAME=cks`, `BLOG_PUBLIC_BASE_URL=https://bonifacio.work/blog`, `PORTFOLIO_BRANCH=main`, `PORTFOLIO_AUTH_MODE=sso`를 확인한다. 단일 파일 배포기에서는 위에서 생성한 구성을 사용한다.
+4. 두 파일을 직접 사용하는 배포기에서는 최종 Compose 구성을 아래와 같이 검사한다.
 
    ```sh
    sh scripts/portfolio-auth-mode.sh exec -- \
